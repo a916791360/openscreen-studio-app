@@ -56,7 +56,8 @@ from cached_path import cached_path
 from f5_tts.infer.utils_infer import load_model, load_vocoder, infer_process, preprocess_ref_audio_text
 from f5_tts.model import DiT
 
-CUSTOM_VOICE_DIR = BASE_DIR / "custom_voice"
+_DATA_DIR_ENV = os.environ.get("OPENSCREEN_STUDIO_DATA_DIR", "").strip()
+CUSTOM_VOICE_DIR = (Path(_DATA_DIR_ENV) / "custom_voice") if _DATA_DIR_ENV else (BASE_DIR / "custom_voice")
 DEFAULT_REF_AUDIO = CUSTOM_VOICE_DIR / "ref_clip_engineer.wav"
 DEFAULT_REF_TEXT = "工程师接单后，移动端会立即收到推送提醒，包括精准的客户地址。"
 

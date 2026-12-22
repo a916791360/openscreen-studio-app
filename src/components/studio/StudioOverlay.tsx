@@ -120,7 +120,13 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
 			if (!event.data || typeof event.data !== "object") return;
-			const msg = event.data as { type?: string; items?: unknown };
+			const msg = event.data as {
+				type?: string;
+				items?: unknown;
+				reqId?: string;
+				action?: string;
+				payload?: Record<string, unknown>;
+			};
 			if (msg.type === "openscreen-studio:back-to-editor") {
 				onClose();
 			} else if (msg.type === "openscreen-studio:history-updated" && Array.isArray(msg.items)) {
@@ -133,11 +139,66 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 							typeof (item as StudioHistoryOption).label === "string",
 					),
 				);
+			} else if (msg.type === "openscreen-studio:voice-ext-req" && msg.reqId && msg.action) {
+				const api = window.electronAPI?.studio;
+				const reply = (result: unknown) => {
+					iframeRef.current?.contentWindow?.postMessage(
+						{ type: "openscreen-studio:voice-ext-res", reqId: msg.reqId, result },
+						"*",
+					);
+				};
+				if (!api) {
+					reply({ ok: false, error: "当前非桌面客户端环境" });
+					return;
+				}
+				const run = async () => {
+					switch (msg.action) {
+						case "status":
+							return await api.voiceExtStatus();
+						case "install":
+							return await api.voiceExtInstall({
+								useMirror: msg.payload?.useMirror !== false,
+							});
+						case "cancel":
+							return await api.voiceExtCancel();
+						case "link":
+							return await api.voiceExtLink(
+								typeof msg.payload?.pythonPath === "string" ? msg.payload.pythonPath : undefined,
+							);
+						case "unlink":
+							return await api.voiceExtUnlink();
+						case "remove":
+							return await api.voiceExtRemove();
+						case "set-mirror":
+							return await api.voiceExtSetMirror(Boolean(msg.payload?.useMirror));
+						case "open-dir":
+							return await api.voiceExtOpenDir();
+						default:
+							return { ok: false, error: `Unknown voice-ext action: ${msg.action}` };
+					}
+				};
+				void run()
+					.then(reply)
+					.catch((err) =>
+						reply({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+					);
 			}
 		};
 		window.addEventListener("message", onMessage);
 		return () => window.removeEventListener("message", onMessage);
 	}, [onClose]);
+
+	// Forward live voice-extension installation progress/logs from Electron main to Studio iframe
+	useEffect(() => {
+		const sub = window.electronAPI?.studio?.onVoiceExtEvent;
+		if (!sub) return;
+		return sub((evt) => {
+			iframeRef.current?.contentWindow?.postMessage(
+				{ type: "openscreen-studio:voice-ext-event", event: evt },
+				"*",
+			);
+		});
+	}, []);
 
 	// Allow Escape to return when loading/error
 	useEffect(() => {

@@ -1,13 +1,44 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { app, type IpcMain } from "electron";
+import { app, BrowserWindow, dialog, type IpcMain, shell } from "electron";
 
 export interface StudioStatus {
 	running: boolean;
 	url: string | null;
 	port: number | null;
 	error: string | null;
+}
+
+export interface VoiceExtConfig {
+	linkedPython?: string;
+	useMirror?: boolean;
+	hfEndpoint?: string;
+}
+
+export interface VoiceExtStatus {
+	installed: boolean;
+	source: "managed" | "linked" | "env" | "none";
+	pythonPath: string | null;
+	device: "mps" | "cuda" | "cpu" | null;
+	sizeBytes: number;
+	installing: boolean;
+	step: "idle" | "venv" | "deps" | "verify" | "done" | "error";
+	useMirror: boolean;
+	hfEndpoint: string;
+	dataDir: string;
+	customVoiceDir: string;
+	managedVenvDir: string;
+	error: string | null;
+}
+
+export interface VoiceExtEvent {
+	type: "step" | "log" | "done" | "error";
+	step?: VoiceExtStatus["step"];
+	line?: string;
+	message?: string;
+	status?: VoiceExtStatus;
 }
 
 export interface StudioEnsureResult {
@@ -27,6 +58,10 @@ let sidecarUrl: string | null = null;
 let sidecarPort: number | null = null;
 let lastError: string | null = null;
 let startPromise: Promise<StudioEnsureResult> | null = null;
+let voiceInstallProc: ChildProcess | null = null;
+let voiceInstallCancelRequested = false;
+let voiceInstallStep: VoiceExtStatus["step"] = "idle";
+let voiceInstallError: string | null = null;
 
 function resolveStudioDir(): string {
 	if (app.isPackaged) {
@@ -78,6 +113,509 @@ function getDataDir(): string {
 	const dir = path.join(app.getPath("userData"), "studio");
 	fs.mkdirSync(dir, { recursive: true });
 	return dir;
+}
+
+function getCustomVoiceDir(): string {
+	const dir = path.join(getDataDir(), "custom_voice");
+	fs.mkdirSync(dir, { recursive: true });
+	return dir;
+}
+
+function getManagedVenvDir(): string {
+	return path.join(getDataDir(), ".venv_tts");
+}
+
+function getVenvPython(venvDir: string): string {
+	return process.platform === "win32"
+		? path.join(venvDir, "Scripts", "python.exe")
+		: path.join(venvDir, "bin", "python");
+}
+
+function getVoiceExtConfigPath(): string {
+	return path.join(getDataDir(), "voice_ext.json");
+}
+
+function readVoiceExtConfig(): VoiceExtConfig {
+	try {
+		const p = getVoiceExtConfigPath();
+		if (!fs.existsSync(p)) return { useMirror: true, hfEndpoint: "https://hf-mirror.com" };
+		const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as VoiceExtConfig;
+		const useMirror = parsed.useMirror !== false;
+		return {
+			linkedPython: typeof parsed.linkedPython === "string" ? parsed.linkedPython.trim() : "",
+			useMirror,
+			hfEndpoint:
+				typeof parsed.hfEndpoint === "string"
+					? parsed.hfEndpoint.trim()
+					: useMirror
+						? "https://hf-mirror.com"
+						: "",
+		};
+	} catch {
+		return { useMirror: true, hfEndpoint: "https://hf-mirror.com" };
+	}
+}
+
+function writeVoiceExtConfig(next: VoiceExtConfig): VoiceExtConfig {
+	const useMirror = next.useMirror !== false;
+	const clean: VoiceExtConfig = {
+		linkedPython: (next.linkedPython ?? "").trim(),
+		useMirror,
+		hfEndpoint: useMirror ? (next.hfEndpoint ?? "https://hf-mirror.com").trim() : "",
+	};
+	fs.writeFileSync(getVoiceExtConfigPath(), JSON.stringify(clean, null, 2), "utf8");
+	return clean;
+}
+
+function measureDirSizeSafe(dirPath: string): number {
+	try {
+		if (!fs.existsSync(dirPath)) return 0;
+		const st = fs.lstatSync(dirPath);
+		if (st.isSymbolicLink() || !st.isDirectory()) return 0;
+		let total = 0;
+		let visited = 0;
+		const stack = [dirPath];
+		while (stack.length > 0 && visited < 40_000) {
+			const current = stack.pop();
+			if (!current) break;
+			let entries: fs.Dirent[];
+			try {
+				entries = fs.readdirSync(current, { withFileTypes: true });
+			} catch {
+				continue;
+			}
+			for (const entry of entries) {
+				visited += 1;
+				const full = path.join(current, entry.name);
+				if (entry.isSymbolicLink()) continue;
+				if (entry.isDirectory()) {
+					stack.push(full);
+				} else if (entry.isFile()) {
+					try {
+						total += fs.statSync(full).size;
+					} catch {
+						// skip transient files
+					}
+				}
+			}
+		}
+		return total;
+	} catch {
+		return 0;
+	}
+}
+
+function probeVoicePython(
+	pyPath: string,
+	timeoutMs = 20_000,
+): Promise<{ ok: boolean; device: "mps" | "cuda" | "cpu" | null; error?: string }> {
+	return new Promise((resolve) => {
+		const code = [
+			"import json, sys",
+			"import torch, f5_tts",
+			"dev = 'cpu'",
+			"if sys.platform == 'darwin' and hasattr(torch.backends, 'mps') and torch.backends.mps.is_available(): dev = 'mps'",
+			"elif torch.cuda.is_available(): dev = 'cuda'",
+			"print('OSS_PROBE:' + json.dumps({'device': dev}))",
+		].join("\n");
+		execFile(
+			pyPath,
+			["-c", code],
+			{ timeout: timeoutMs, windowsHide: true },
+			(err, stdout, stderr) => {
+				if (err) {
+					const detail = (stderr || err.message || "").trim().split(/\r?\n/).slice(-3).join(" ");
+					resolve({ ok: false, device: null, error: detail || "缺少 PyTorch 或 F5-TTS 依赖" });
+					return;
+				}
+				const match = /OSS_PROBE:(\{.*\})/.exec(stdout || "");
+				if (match) {
+					try {
+						const data = JSON.parse(match[1]) as { device?: string };
+						const dev = data.device === "mps" || data.device === "cuda" ? data.device : "cpu";
+						resolve({ ok: true, device: dev });
+						return;
+					} catch {
+						// fall through
+					}
+				}
+				resolve({ ok: true, device: "cpu" });
+			},
+		);
+	});
+}
+
+function detectNvidiaGpu(): Promise<boolean> {
+	if (process.platform !== "win32") return Promise.resolve(false);
+	return new Promise((resolve) => {
+		execFile("nvidia-smi", ["-L"], { timeout: 3000, windowsHide: true }, (err, stdout) => {
+			resolve(!err && Boolean(stdout && stdout.trim()));
+		});
+	});
+}
+
+export async function getVoiceExtStatus(): Promise<VoiceExtStatus> {
+	const dataDir = getDataDir();
+	const customVoiceDir = getCustomVoiceDir();
+	const managedVenvDir = getManagedVenvDir();
+	const cfg = readVoiceExtConfig();
+
+	const candidates: Array<{ source: VoiceExtStatus["source"]; path: string }> = [];
+	if (cfg.linkedPython && fs.existsSync(cfg.linkedPython)) {
+		candidates.push({ source: "linked", path: cfg.linkedPython });
+	}
+	const envPy = (process.env.OPENSCREEN_STUDIO_VOICE_PYTHON ?? "").trim();
+	if (envPy && fs.existsSync(envPy)) {
+		candidates.push({ source: "env", path: envPy });
+	}
+	const managedPy = getVenvPython(managedVenvDir);
+	if (fs.existsSync(managedPy)) {
+		candidates.push({ source: "managed", path: managedPy });
+	}
+	const homePy = getVenvPython(path.join(os.homedir(), ".openscreen-studio", ".venv_tts"));
+	if (fs.existsSync(homePy)) {
+		candidates.push({ source: "linked", path: homePy });
+	}
+
+	let installed = false;
+	let source: VoiceExtStatus["source"] = "none";
+	let pythonPath: string | null = null;
+	let device: VoiceExtStatus["device"] = null;
+	let probeError: string | null = null;
+
+	for (const cand of candidates) {
+		const res = await probeVoicePython(cand.path);
+		if (res.ok) {
+			installed = true;
+			source = cand.source;
+			pythonPath = cand.path;
+			device = res.device;
+			probeError = null;
+			break;
+		}
+		if (!probeError) probeError = res.error ?? null;
+	}
+
+	return {
+		installed,
+		source,
+		pythonPath,
+		device,
+		sizeBytes: measureDirSizeSafe(managedVenvDir),
+		installing: Boolean(voiceInstallProc),
+		step: voiceInstallProc ? voiceInstallStep : installed ? "done" : voiceInstallStep,
+		useMirror: cfg.useMirror !== false,
+		hfEndpoint: cfg.hfEndpoint ?? "",
+		dataDir,
+		customVoiceDir,
+		managedVenvDir,
+		error: voiceInstallError ?? (installed ? null : probeError),
+	};
+}
+
+function emitVoiceExtEvent(event: VoiceExtEvent): void {
+	for (const win of BrowserWindow.getAllWindows()) {
+		if (!win.isDestroyed()) {
+			win.webContents.send("studio:voice-ext-event", event);
+		}
+	}
+}
+
+function runStreamedProcess(
+	cmd: string,
+	args: string[],
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+): Promise<{ code: number | null; stderrTail: string }> {
+	return new Promise((resolve, reject) => {
+		let stderrTail = "";
+		const proc = spawn(cmd, args, {
+			cwd,
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsHide: true,
+		});
+		voiceInstallProc = proc;
+		let lineBuf = "";
+		const flush = (chunk: Buffer, isErr: boolean) => {
+			const text = chunk.toString("utf8");
+			if (isErr) stderrTail = (stderrTail + text).slice(-2000);
+			lineBuf += text;
+			const parts = lineBuf.split(/\r?\n/);
+			lineBuf = parts.pop() ?? "";
+			for (const line of parts) {
+				const trimmed = line.trim();
+				if (trimmed) emitVoiceExtEvent({ type: "log", line: trimmed });
+			}
+		};
+		proc.stdout?.on("data", (c: Buffer) => flush(c, false));
+		proc.stderr?.on("data", (c: Buffer) => flush(c, true));
+		proc.on("error", (err) => {
+			if (voiceInstallProc === proc) voiceInstallProc = null;
+			reject(err);
+		});
+		proc.on("exit", (code) => {
+			if (lineBuf.trim()) emitVoiceExtEvent({ type: "log", line: lineBuf.trim() });
+			if (voiceInstallProc === proc) voiceInstallProc = null;
+			resolve({ code, stderrTail });
+		});
+	});
+}
+
+export async function installVoiceExtension(options?: {
+	useMirror?: boolean;
+}): Promise<{ ok: boolean; error?: string; status?: VoiceExtStatus }> {
+	if (voiceInstallProc) {
+		return { ok: false, error: "克隆引擎正在安装中，请稍候。" };
+	}
+	const useMirror = options?.useMirror !== false;
+	const cfg = readVoiceExtConfig();
+	writeVoiceExtConfig({
+		...cfg,
+		useMirror,
+		hfEndpoint: useMirror ? "https://hf-mirror.com" : "",
+	});
+
+	voiceInstallCancelRequested = false;
+	voiceInstallError = null;
+	const studioDir = resolveStudioDir();
+	const runtimeDir = resolveRuntimeDir();
+	const basePython = resolvePythonExecutable(studioDir, runtimeDir);
+	const venvDir = getManagedVenvDir();
+	const venvPython = getVenvPython(venvDir);
+	const reqFile = path.join(studioDir, "requirements-voice.txt");
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		PYTHONUTF8: "1",
+		PYTHONIOENCODING: "utf-8",
+		PIP_DISABLE_PIP_VERSION_CHECK: "1",
+		...(useMirror ? { HF_ENDPOINT: "https://hf-mirror.com" } : {}),
+	};
+
+	const fail = async (message: string) => {
+		voiceInstallStep = "error";
+		voiceInstallError = message;
+		emitVoiceExtEvent({ type: "error", step: "error", message });
+		return { ok: false, error: message, status: await getVoiceExtStatus() };
+	};
+
+	try {
+		if (!fs.existsSync(reqFile)) {
+			return await fail(`未找到依赖清单：${reqFile}`);
+		}
+
+		// Step 1: Create isolated virtualenv
+		voiceInstallStep = "venv";
+		emitVoiceExtEvent({ type: "step", step: "venv", message: "正在创建独立 Python 环境…" });
+		if (!fs.existsSync(venvPython)) {
+			const r1 = await runStreamedProcess(basePython, ["-m", "venv", venvDir], env, studioDir);
+			if (voiceInstallCancelRequested) return await fail("已取消安装。");
+			if (r1.code !== 0 || !fs.existsSync(venvPython)) {
+				return await fail(`创建虚拟环境失败（code=${r1.code}）。${r1.stderrTail.slice(-300)}`);
+			}
+		} else {
+			emitVoiceExtEvent({ type: "log", line: `复用已有环境目录：${venvDir}` });
+		}
+
+		// Step 2: Install PyTorch + F5-TTS dependencies
+		voiceInstallStep = "deps";
+		emitVoiceExtEvent({
+			type: "step",
+			step: "deps",
+			message: "正在安装 PyTorch 与 F5-TTS（体积较大，可能需要数分钟）…",
+		});
+		const mirrorArgs = useMirror
+			? [
+					"-i",
+					"https://pypi.tuna.tsinghua.edu.cn/simple",
+					"--trusted-host",
+					"pypi.tuna.tsinghua.edu.cn",
+				]
+			: [];
+		await runStreamedProcess(
+			venvPython,
+			["-m", "pip", "install", "--upgrade", "pip", ...mirrorArgs],
+			env,
+			studioDir,
+		);
+		if (voiceInstallCancelRequested) return await fail("已取消安装。");
+
+		if (process.platform === "win32") {
+			const hasNvidia = await detectNvidiaGpu();
+			if (!hasNvidia) {
+				emitVoiceExtEvent({
+					type: "log",
+					line: "未检测到 NVIDIA 独立显卡，优先安装轻量 CPU 版 PyTorch。",
+				});
+				const rt = await runStreamedProcess(
+					venvPython,
+					[
+						"-m",
+						"pip",
+						"install",
+						"torch>=2.2.0",
+						"torchaudio>=2.2.0",
+						"--index-url",
+						"https://download.pytorch.org/whl/cpu",
+					],
+					env,
+					studioDir,
+				);
+				if (voiceInstallCancelRequested) return await fail("已取消安装。");
+				if (rt.code !== 0) {
+					emitVoiceExtEvent({ type: "log", line: "CPU 源安装未完成，继续尝试默认源…" });
+				}
+			}
+		}
+
+		const r2 = await runStreamedProcess(
+			venvPython,
+			["-m", "pip", "install", "-r", reqFile, ...mirrorArgs],
+			env,
+			studioDir,
+		);
+		if (voiceInstallCancelRequested) return await fail("已取消安装。");
+		if (r2.code !== 0) {
+			return await fail(`依赖安装失败（code=${r2.code}）。${r2.stderrTail.slice(-400)}`);
+		}
+
+		// Step 3: Verify imports
+		voiceInstallStep = "verify";
+		emitVoiceExtEvent({ type: "step", step: "verify", message: "正在校验 PyTorch 与 F5-TTS…" });
+		const probe = await probeVoicePython(venvPython, 30_000);
+		if (!probe.ok) {
+			return await fail(`环境校验失败：${probe.error ?? "未知错误"}`);
+		}
+
+		writeVoiceExtConfig({
+			linkedPython: "",
+			useMirror,
+			hfEndpoint: useMirror ? "https://hf-mirror.com" : "",
+		});
+		voiceInstallStep = "done";
+		voiceInstallError = null;
+		const status = await getVoiceExtStatus();
+		emitVoiceExtEvent({ type: "done", step: "done", message: "克隆引擎已就绪", status });
+		return { ok: true, status };
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		return await fail(voiceInstallCancelRequested ? "已取消安装。" : msg);
+	}
+}
+
+export async function cancelVoiceInstall(): Promise<{ ok: boolean }> {
+	voiceInstallCancelRequested = true;
+	const proc = voiceInstallProc;
+	if (!proc) return { ok: true };
+	await new Promise<void>((resolve) => {
+		const timer = setTimeout(() => {
+			try {
+				proc.kill("SIGKILL");
+			} catch {
+				// ignore
+			}
+			resolve();
+		}, 2000);
+		proc.once("exit", () => {
+			clearTimeout(timer);
+			resolve();
+		});
+		try {
+			proc.kill("SIGTERM");
+		} catch {
+			clearTimeout(timer);
+			resolve();
+		}
+	});
+	voiceInstallProc = null;
+	return { ok: true };
+}
+
+export async function linkVoicePython(
+	parentWindow?: BrowserWindow | null,
+	explicitPath?: string,
+): Promise<{ ok: boolean; canceled?: boolean; error?: string; status?: VoiceExtStatus }> {
+	let target = (explicitPath ?? "").trim();
+	if (!target) {
+		const pickOpts: Electron.OpenDialogOptions = {
+			title: "选择已有克隆环境的 Python 可执行文件（如 .venv_tts/bin/python）",
+			properties: ["openFile"],
+		};
+		const res = parentWindow
+			? await dialog.showOpenDialog(parentWindow, pickOpts)
+			: await dialog.showOpenDialog(pickOpts);
+		if (res.canceled || res.filePaths.length === 0) {
+			return { ok: false, canceled: true };
+		}
+		target = res.filePaths[0];
+	}
+	if (!fs.existsSync(target)) {
+		return { ok: false, error: `找不到文件：${target}` };
+	}
+	const probe = await probeVoicePython(target, 25_000);
+	if (!probe.ok) {
+		return {
+			ok: false,
+			error: `所选 Python 环境缺少 PyTorch 或 F5-TTS：${probe.error ?? "校验失败"}`,
+		};
+	}
+	const cfg = readVoiceExtConfig();
+	writeVoiceExtConfig({ ...cfg, linkedPython: target });
+	voiceInstallError = null;
+	voiceInstallStep = "done";
+	return { ok: true, status: await getVoiceExtStatus() };
+}
+
+export async function unlinkVoicePython(): Promise<{ ok: boolean; status: VoiceExtStatus }> {
+	const cfg = readVoiceExtConfig();
+	writeVoiceExtConfig({ ...cfg, linkedPython: "" });
+	voiceInstallStep = "idle";
+	voiceInstallError = null;
+	return { ok: true, status: await getVoiceExtStatus() };
+}
+
+export async function removeVoiceExtension(): Promise<{
+	ok: boolean;
+	error?: string;
+	status?: VoiceExtStatus;
+}> {
+	if (voiceInstallProc) {
+		return { ok: false, error: "请先取消正在进行的安装。" };
+	}
+	try {
+		const venvDir = getManagedVenvDir();
+		if (fs.existsSync(venvDir)) {
+			fs.rmSync(venvDir, { recursive: true, force: true });
+		}
+		const cfg = readVoiceExtConfig();
+		if (cfg.linkedPython?.startsWith(venvDir)) {
+			writeVoiceExtConfig({ ...cfg, linkedPython: "" });
+		}
+		voiceInstallStep = "idle";
+		voiceInstallError = null;
+		return { ok: true, status: await getVoiceExtStatus() };
+	} catch (err) {
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+}
+
+export async function setVoiceExtMirror(useMirror: boolean): Promise<{
+	ok: boolean;
+	status: VoiceExtStatus;
+}> {
+	const cfg = readVoiceExtConfig();
+	writeVoiceExtConfig({
+		...cfg,
+		useMirror,
+		hfEndpoint: useMirror ? "https://hf-mirror.com" : "",
+	});
+	return { ok: true, status: await getVoiceExtStatus() };
+}
+
+export async function openCustomVoiceDir(): Promise<{ ok: boolean; path: string }> {
+	const dir = getCustomVoiceDir();
+	await shell.openPath(dir);
+	return { ok: true, path: dir };
 }
 
 async function fetchHealth(baseUrl: string): Promise<Record<string, unknown> | null> {
@@ -133,6 +671,7 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 			args.push("--ffmpeg-dir", ffmpegDir);
 		}
 
+		const voiceCfg = readVoiceExtConfig();
 		const env: NodeJS.ProcessEnv = {
 			...process.env,
 			PYTHONUTF8: "1",
@@ -141,6 +680,12 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 			OPENSCREEN_STUDIO_NO_BROWSER: "1",
 			OPENSCREEN_STUDIO_DATA_DIR: dataDir,
 		};
+		if (voiceCfg.linkedPython) {
+			env.OPENSCREEN_STUDIO_VOICE_PYTHON = voiceCfg.linkedPython;
+		}
+		if (voiceCfg.useMirror && voiceCfg.hfEndpoint) {
+			env.HF_ENDPOINT = voiceCfg.hfEndpoint;
+		}
 		if (ffmpegDir) {
 			env.OPENSCREEN_STUDIO_FFMPEG_DIR = ffmpegDir;
 		}
@@ -290,6 +835,7 @@ export function saveStudioHandoff(payload: {
 }
 
 export async function shutdownStudio(): Promise<void> {
+	await cancelVoiceInstall();
 	const proc = childProc;
 	childProc = null;
 	sidecarUrl = null;
@@ -335,4 +881,18 @@ export function registerStudioIpc(ipcMain: IpcMain): void {
 		await shutdownStudio();
 		return { ok: true };
 	});
+	ipcMain.handle("studio:voice-ext-status", () => getVoiceExtStatus());
+	ipcMain.handle("studio:voice-ext-install", (_event, opts?: { useMirror?: boolean }) =>
+		installVoiceExtension(opts),
+	);
+	ipcMain.handle("studio:voice-ext-cancel", () => cancelVoiceInstall());
+	ipcMain.handle("studio:voice-ext-link", (event, explicitPath?: string) =>
+		linkVoicePython(BrowserWindow.fromWebContents(event.sender), explicitPath),
+	);
+	ipcMain.handle("studio:voice-ext-unlink", () => unlinkVoicePython());
+	ipcMain.handle("studio:voice-ext-remove", () => removeVoiceExtension());
+	ipcMain.handle("studio:voice-ext-set-mirror", (_event, useMirror: boolean) =>
+		setVoiceExtMirror(Boolean(useMirror)),
+	);
+	ipcMain.handle("studio:voice-ext-open-dir", () => openCustomVoiceDir());
 }

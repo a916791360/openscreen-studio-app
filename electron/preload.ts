@@ -713,6 +713,23 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			exportedVideoPath?: string | null;
 		}) => ipcRenderer.invoke("studio:save-handoff", payload),
 		stop: () => ipcRenderer.invoke("studio:stop"),
+		voiceExtStatus: () => ipcRenderer.invoke("studio:voice-ext-status"),
+		voiceExtInstall: (opts?: { useMirror?: boolean }) =>
+			ipcRenderer.invoke("studio:voice-ext-install", opts),
+		voiceExtCancel: () => ipcRenderer.invoke("studio:voice-ext-cancel"),
+		voiceExtLink: (explicitPath?: string) =>
+			ipcRenderer.invoke("studio:voice-ext-link", explicitPath),
+		voiceExtUnlink: () => ipcRenderer.invoke("studio:voice-ext-unlink"),
+		voiceExtRemove: () => ipcRenderer.invoke("studio:voice-ext-remove"),
+		voiceExtSetMirror: (useMirror: boolean) =>
+			ipcRenderer.invoke("studio:voice-ext-set-mirror", useMirror),
+		voiceExtOpenDir: () => ipcRenderer.invoke("studio:voice-ext-open-dir"),
+		onVoiceExtEvent: (callback: (event: import("./studioSidecar").VoiceExtEvent) => void) => {
+			const listener = (_e: unknown, event: import("./studioSidecar").VoiceExtEvent) =>
+				callback(event);
+			ipcRenderer.on("studio:voice-ext-event", listener);
+			return () => ipcRenderer.removeListener("studio:voice-ext-event", listener);
+		},
 	},
 	// --- CLI mode (hidden runner windows; see electron/cli/) ---
 	cliGetRequest: (): Promise<import("../src/lib/cliContracts").CliRequest> => {

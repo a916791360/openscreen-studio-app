@@ -14,6 +14,7 @@ Anti-AI-slop design: 零塑料渐变 · 严格时间轴字数拟合 · 精密工
   (访问 http://localhost:8765)
 """
 
+import base64
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
@@ -114,8 +116,23 @@ def get_subtitle_font() -> str:
         return 'PingFang SC'
     return 'Noto Sans CJK SC'
 
+def load_voice_ext_config() -> dict:
+    """动态读取桌面版扩展配置文件（无需重启 sidecar 即可即时生效）"""
+    cfg_path = DATA_DIR / "voice_ext.json"
+    if not cfg_path.exists():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
 def get_custom_tts_python() -> str:
-    """跨平台寻找专属音色模型运行环境 (支持环境变量、数据目录、用户目录与开发目录 .venv_tts)"""
+    """跨平台寻找专属音色模型运行环境 (优先读取扩展配置，其次环境变量、数据目录、用户目录与开发目录 .venv_tts)"""
+    cfg = load_voice_ext_config()
+    linked_py = str(cfg.get("linkedPython") or "").strip()
+    if linked_py and Path(linked_py).exists():
+        return linked_py
     env_py = os.environ.get("OPENSCREEN_STUDIO_VOICE_PYTHON", "").strip()
     if env_py and Path(env_py).exists():
         return env_py
@@ -132,16 +149,46 @@ def get_custom_tts_python() -> str:
                 return str(cand)
     return sys.executable
 
+def get_custom_tts_env() -> dict:
+    """为 F5-TTS 子进程注入可写数据目录与镜像加速变量"""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["OPENSCREEN_STUDIO_DATA_DIR"] = str(DATA_DIR)
+    cfg = load_voice_ext_config()
+    use_mirror = cfg.get("useMirror", True)
+    hf_ep = str(cfg.get("hfEndpoint") or "").strip()
+    if use_mirror:
+        env["HF_ENDPOINT"] = hf_ep or "https://hf-mirror.com"
+    elif "HF_ENDPOINT" in env and not hf_ep:
+        env.pop("HF_ENDPOINT", None)
+    return env
+
 def check_custom_tts_available() -> tuple:
     """自检本地专属音色推理环境 (PyTorch + F5-TTS)"""
     py_bin = get_custom_tts_python()
     try:
-        res = subprocess.run([py_bin, "-c", "import torch, f5_tts"], capture_output=True, timeout=5)
+        res = subprocess.run([py_bin, "-c", "import torch, f5_tts"], capture_output=True, timeout=25)
         if res.returncode != 0:
-            return False, "未检测到专属音色深度学习环境 (缺少 PyTorch 或 F5-TTS)。请先运行 'pip install -r requirements-voice.txt'，或直接使用开箱即用的标准音色（如晓晓、云希）。"
+            return False, "尚未安装专属声音克隆引擎 (PyTorch + F5-TTS)。请点击音色卡片右上角「管理克隆音色 → 扩展引擎」一键安装或关联已有环境，或先使用内置标准音色。"
         return True, ""
     except Exception as e:
         return False, f"专属音色环境检查异常: {str(e)}"
+
+def read_custom_voices_raw() -> list:
+    v_json = CUSTOM_VOICE_DIR / "voices.json"
+    if not v_json.exists():
+        return []
+    try:
+        data = json.loads(v_json.read_text(encoding="utf-8"))
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def write_custom_voices_raw(entries: list) -> None:
+    CUSTOM_VOICE_DIR.mkdir(parents=True, exist_ok=True)
+    v_json = CUSTOM_VOICE_DIR / "voices.json"
+    v_json.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
 
 RECORDINGS_DIR = get_openscreen_recordings_dir()
 DOWNLOADS_DIR = Path.home() / "Downloads"
@@ -621,9 +668,12 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
       <!-- Voice Calibration Rack -->
       <section class="card" style="padding: 16px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px;">
-          <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">解说音色与语速</span>
-          <span class="tag mono" id="speed-meter">4.3 字/秒</span>
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px;">
+          <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary); white-space: nowrap;">解说音色与语速</span>
+          <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+            <button type="button" class="btn btn-sm" onclick="openVoiceExtModal()" title="安装或关联本地 F5-TTS 克隆引擎，管理专属克隆音色">管理克隆音色</button>
+            <span class="tag mono" id="speed-meter">4.3 字/秒</span>
+          </div>
         </div>
 
         <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;" id="voice-rack">
@@ -978,8 +1028,137 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <div id="pron-builtin-grid" class="mono" style="margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; max-height: 200px; overflow-y: auto;"></div>
         </details>
       </div>
-      <div class="card-header" style="border-top: 1px solid var(--border-subtle); border-bottom: none; border-radius: 0; padding: 10px 18px; justify-content: flex-end; gap: 8px;">
+      <div class="card-header" style="border-top: 1px solid var(--border-subtle); border-bottom: none; border-radius: 0; padding: 12px 16px; justify-content: flex-end; gap: 8px;">
         <button class="btn" onclick="closePronunciationModal()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- V4.0 Voice Cloning Extension & Custom Voices Modal -->
+  <div id="voice-ext-modal" style="position: fixed; inset: 0; background: var(--backdrop-modal); backdrop-filter: blur(5px); display: none; z-index: 1030; align-items: center; justify-content: center; padding: 20px;">
+    <div class="card" role="dialog" aria-modal="true" aria-labelledby="voice-ext-title" style="width: 680px; max-width: 100%; max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 48px rgba(0,0,0,0.32); border: 1px solid var(--border-default);">
+      <div class="card-header" style="padding: 12px 16px;">
+        <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+          <span id="voice-ext-title" style="font-weight: 700; font-size: 13px; color: var(--text-primary); white-space: nowrap;">声音克隆扩展</span>
+          <span id="voice-ext-header-badge" class="tag mono">检测中</span>
+        </div>
+        <button type="button" class="btn btn-sm" onclick="closeVoiceExtModal()" aria-label="关闭">✕</button>
+      </div>
+
+      <!-- Segmented Tabs -->
+      <div style="display: flex; gap: 4px; padding: 12px 16px 0; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface);">
+        <button type="button" id="vext-tab-voices" class="btn btn-sm" onclick="switchVoiceExtTab('voices')" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 2px solid var(--color-accent); background: var(--bg-well); color: var(--text-primary); font-weight: 600;">我的音色</button>
+        <button type="button" id="vext-tab-engine" class="btn btn-sm" onclick="switchVoiceExtTab('engine')" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-secondary);">扩展引擎</button>
+      </div>
+
+      <!-- Modal Body -->
+      <div style="padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; flex: 1; min-height: 0;">
+        <!-- Inline feedback banner -->
+        <div id="vext-feedback" style="display: none; padding: 10px 12px; border-radius: var(--r-control); font-size: 12px; line-height: 1.5; border: 1px solid var(--border-subtle);"></div>
+
+        <!-- TAB 1: My Custom Voices -->
+        <div id="vext-panel-voices" style="display: flex; flex-direction: column; gap: 16px;">
+          <div id="vext-engine-hint" style="display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-radius: var(--r-control); background: var(--color-warning-subtle); border: 1px solid var(--border-subtle); font-size: 12px; color: var(--text-secondary);">
+            <span>当前尚未就绪本地克隆引擎（PyTorch + F5-TTS），添加后的音色需先配置引擎才可试听和合成。</span>
+            <button type="button" class="btn btn-sm" onclick="switchVoiceExtTab('engine')">去配置引擎</button>
+          </div>
+
+          <!-- Existing custom voices -->
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+              <span style="font-weight: 600; font-size: 12px; color: var(--text-primary);">已添加的克隆音色</span>
+              <button type="button" class="btn btn-sm" id="vext-open-dir-btn" onclick="openVoiceCustomDir()" style="display: none;">打开素材目录</button>
+            </div>
+            <div id="vext-custom-list" style="display: flex; flex-direction: column; gap: 8px;"></div>
+          </div>
+
+          <!-- Add new custom voice form -->
+          <div style="background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 16px; display: flex; flex-direction: column; gap: 12px;">
+            <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">新增克隆音色</span>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+              <div style="display: flex; flex-direction: column; gap: 4px;">
+                <label for="vext-name-input" style="font-size: 11.5px; color: var(--text-secondary);">音色名称</label>
+                <input type="text" id="vext-name-input" placeholder="例如：杨冉" style="width: 100%; min-height: 32px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 4px;">
+                <label for="vext-role-input" style="font-size: 11.5px; color: var(--text-secondary);">角色简介（选填）</label>
+                <input type="text" id="vext-role-input" placeholder="例如：产品讲师 · 1:1 复刻" style="width: 100%; min-height: 32px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
+              </div>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <label style="font-size: 11.5px; color: var(--text-secondary);">参考音频（建议 5~15 秒干净单人说话，自动转为 24kHz 单声道 WAV）</label>
+              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <button type="button" class="btn btn-sm" onclick="document.getElementById('vext-audio-file').click()">选择音频文件</button>
+                <input type="file" id="vext-audio-file" accept=".wav,.mp3,.m4a,.ogg,.flac,.webm,.aac" style="display: none;" onchange="handleVoiceAudioPick(this.files)">
+                <span id="vext-audio-picked-info" class="mono" style="font-size: 11.5px; color: var(--text-muted);">未选择文件（支持 wav / mp3 / m4a / flac，≤ 20 MB）</span>
+              </div>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <label for="vext-reftext-input" style="font-size: 11.5px; color: var(--text-secondary);">参考文本（必须与录音里说的话完全一致）</label>
+              <textarea id="vext-reftext-input" placeholder="例如：工程师接单后，移动端会立即收到推送提醒，包括精准的客户地址。" style="width: 100%; min-height: 68px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 10px 12px; font-size: 12px; line-height: 1.5; resize: vertical; outline: none; font-family: var(--font-display);"></textarea>
+            </div>
+            <div style="display: flex; justify-content: flex-end; gap: 8px;">
+              <button type="button" class="btn btn-primary" id="vext-save-voice-btn" onclick="submitNewCustomVoice()">保存并添加音色</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: Extension Engine -->
+        <div id="vext-panel-engine" style="display: none; flex-direction: column; gap: 16px;">
+          <div style="background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 16px; display: flex; flex-direction: column; gap: 10px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+              <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">本地推理引擎状态</span>
+              <span id="vext-status-pill" class="tag mono">检测中</span>
+            </div>
+            <div style="display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 6px 12px; font-size: 12px;">
+              <span style="color: var(--text-muted);">来源模式</span>
+              <span id="vext-meta-source" style="color: var(--text-primary);">—</span>
+              <span style="color: var(--text-muted);">加速设备</span>
+              <span id="vext-meta-device" class="mono" style="color: var(--text-primary);">—</span>
+              <span style="color: var(--text-muted);">环境占用</span>
+              <span id="vext-meta-size" class="mono" style="color: var(--text-primary);">—</span>
+              <span style="color: var(--text-muted);">Python 路径</span>
+              <span id="vext-meta-path" class="mono" style="color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">—</span>
+            </div>
+          </div>
+
+          <!-- Progress steps -->
+          <div id="vext-progress-wrap" style="display: none; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 14px 16px; flex-direction: column; gap: 10px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px;">
+              <span id="vext-progress-label" style="font-weight: 600; color: var(--text-primary);">准备安装…</span>
+              <span id="vext-progress-step-tag" class="tag mono tag-active">1/3</span>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;">
+              <div id="vext-step-venv" style="height: 4px; border-radius: var(--r-tag); background: var(--border-default);"></div>
+              <div id="vext-step-deps" style="height: 4px; border-radius: var(--r-tag); background: var(--border-default);"></div>
+              <div id="vext-step-verify" style="height: 4px; border-radius: var(--r-tag); background: var(--border-default);"></div>
+            </div>
+            <pre id="vext-log-box" class="mono" style="max-height: 150px; overflow: auto; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 10px 12px; font-size: 11px; line-height: 1.5; color: var(--text-secondary); white-space: pre-wrap; word-break: break-all;"></pre>
+          </div>
+
+          <!-- Mirror & Actions -->
+          <div id="vext-controls-wrap" style="display: flex; flex-direction: column; gap: 12px;">
+            <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-primary); cursor: pointer; user-select: none;">
+              <input type="checkbox" id="vext-mirror-toggle" checked onchange="toggleVoiceExtMirror(this.checked)" style="accent-color: var(--color-accent);">
+              <span>使用国内镜像加速（清华 PyPI + hf-mirror，推荐）</span>
+            </label>
+            <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+              <button type="button" class="btn btn-primary" id="vext-install-btn" onclick="startVoiceExtInstall()">一键安装克隆引擎（约 3 GB）</button>
+              <button type="button" class="btn" id="vext-cancel-btn" onclick="cancelVoiceExtInstall()" style="display: none;">取消安装</button>
+              <button type="button" class="btn" id="vext-link-btn" onclick="linkExistingVoiceEnv()">关联已有环境</button>
+              <button type="button" class="btn" id="vext-unlink-btn" onclick="unlinkVoiceEnv()" style="display: none;">解除关联</button>
+              <button type="button" class="btn" id="vext-remove-btn" onclick="confirmRemoveVoiceEnv()" style="display: none; color: var(--color-danger);">卸载扩展</button>
+            </div>
+          </div>
+
+          <div style="font-size: 11.5px; color: var(--text-muted); line-height: 1.6; border-top: 1px solid var(--border-subtle); padding-top: 12px;">
+            说明：引擎环境、参考录音与 <code>voices.json</code> 均保存在本机用户目录，不会上传云端，软件更新也不会覆盖；卸载扩展时会保留「我的音色」里的录音素材。无独立显卡的 Windows 笔记本推理较慢，日常建议优先使用内置标准音色。
+          </div>
+        </div>
+      </div>
+
+      <div class="card-header" style="border-top: 1px solid var(--border-subtle); border-bottom: none; border-radius: 0; padding: 12px 16px; justify-content: flex-end; gap: 8px;">
+        <button type="button" class="btn" onclick="closeVoiceExtModal()">关闭</button>
       </div>
     </div>
   </div>
@@ -1042,6 +1221,14 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         await loadDesktopHandoff(msg.videoPath, msg.handoffPath || '', msg.isExported !== false);
       } else if (msg.type === 'openscreen-studio:load-history' && msg.idx !== undefined) {
         await loadHistoryProject(String(msg.idx));
+      } else if (msg.type === 'openscreen-studio:voice-ext-res' && msg.reqId) {
+        const resolver = _voiceExtPending.get(msg.reqId);
+        if (resolver) {
+          _voiceExtPending.delete(msg.reqId);
+          resolver(msg.result);
+        }
+      } else if (msg.type === 'openscreen-studio:voice-ext-event' && msg.event) {
+        handleVoiceExtEvent(msg.event);
       } else if (msg.type === 'openscreen-studio:set-theme' && (msg.theme === 'dark' || msg.theme === 'light')) {
         document.documentElement.setAttribute('data-theme', msg.theme);
         try { localStorage.setItem('studio_theme', msg.theme); } catch (e) {}
@@ -1072,6 +1259,409 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       await fetchRecordings();
       await fetchHistoryProjects();
       await loadPronunciationDict();
+    }
+
+    // ============ V4.0 声音克隆扩展管理 ============
+    const _voiceExtPending = new Map();
+    let _voiceExtReqSeq = 0;
+    let _voiceExtStatus = null;
+    let _voiceAudioPicked = null;
+    let _voiceDeleteConfirmId = null;
+
+    function callHostVoiceExt(action, payload) {
+      if (!IS_EMBEDDED_DESKTOP || !window.parent || window.parent === window) {
+        return Promise.resolve({ ok: false, error: '当前为浏览器独立模式，请在桌面端使用扩展管理。' });
+      }
+      return new Promise((resolve) => {
+        const reqId = `vext_${++_voiceExtReqSeq}_${Date.now()}`;
+        _voiceExtPending.set(reqId, resolve);
+        window.parent.postMessage({ type: 'openscreen-studio:voice-ext-req', reqId, action, payload: payload || {} }, '*');
+        setTimeout(() => {
+          if (_voiceExtPending.has(reqId)) {
+            _voiceExtPending.delete(reqId);
+            resolve({ ok: false, error: '请求超时，请重试。' });
+          }
+        }, action === 'install' ? 1800000 : 35000);
+      });
+    }
+
+    function showVoiceExtFeedback(text, tone) {
+      const box = document.getElementById('vext-feedback');
+      if (!box) return;
+      if (!text) {
+        box.style.display = 'none';
+        return;
+      }
+      box.style.display = 'block';
+      box.textContent = text;
+      if (tone === 'error') {
+        box.style.background = 'var(--color-danger-subtle)';
+        box.style.color = 'var(--color-danger)';
+      } else if (tone === 'success') {
+        box.style.background = 'var(--color-success-subtle)';
+        box.style.color = 'var(--color-accent-text)';
+      } else {
+        box.style.background = 'var(--bg-well)';
+        box.style.color = 'var(--text-secondary)';
+      }
+    }
+
+    function switchVoiceExtTab(tab) {
+      const isVoices = tab !== 'engine';
+      document.getElementById('vext-panel-voices').style.display = isVoices ? 'flex' : 'none';
+      document.getElementById('vext-panel-engine').style.display = isVoices ? 'none' : 'flex';
+      const tv = document.getElementById('vext-tab-voices');
+      const te = document.getElementById('vext-tab-engine');
+      tv.style.borderBottomColor = isVoices ? 'var(--color-accent)' : 'transparent';
+      tv.style.background = isVoices ? 'var(--bg-well)' : 'transparent';
+      tv.style.color = isVoices ? 'var(--text-primary)' : 'var(--text-secondary)';
+      tv.style.fontWeight = isVoices ? '600' : '500';
+      te.style.borderBottomColor = !isVoices ? 'var(--color-accent)' : 'transparent';
+      te.style.background = !isVoices ? 'var(--bg-well)' : 'transparent';
+      te.style.color = !isVoices ? 'var(--text-primary)' : 'var(--text-secondary)';
+      te.style.fontWeight = !isVoices ? '600' : '500';
+      showVoiceExtFeedback('');
+    }
+
+    function formatBytesHuman(bytes) {
+      const n = Number(bytes) || 0;
+      if (n <= 0) return '—';
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+      if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+      return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+
+    function renderVoiceExtStatus(st) {
+      _voiceExtStatus = st;
+      const headBadge = document.getElementById('voice-ext-header-badge');
+      const pill = document.getElementById('vext-status-pill');
+      const hint = document.getElementById('vext-engine-hint');
+      const srcEl = document.getElementById('vext-meta-source');
+      const devEl = document.getElementById('vext-meta-device');
+      const sizeEl = document.getElementById('vext-meta-size');
+      const pathEl = document.getElementById('vext-meta-path');
+      const openBtn = document.getElementById('vext-open-dir-btn');
+      const mirrorBox = document.getElementById('vext-mirror-toggle');
+      const instBtn = document.getElementById('vext-install-btn');
+      const cancelBtn = document.getElementById('vext-cancel-btn');
+      const linkBtn = document.getElementById('vext-link-btn');
+      const unlinkBtn = document.getElementById('vext-unlink-btn');
+      const remBtn = document.getElementById('vext-remove-btn');
+
+      if (!st || st.ok === false) {
+        if (headBadge) { headBadge.textContent = '桌面端可用'; headBadge.className = 'tag mono'; }
+        if (pill) { pill.textContent = '独立模式'; pill.className = 'tag mono'; }
+        if (openBtn) openBtn.style.display = 'none';
+        if (instBtn) instBtn.style.display = 'none';
+        if (linkBtn) linkBtn.style.display = 'none';
+        return;
+      }
+
+      if (openBtn) openBtn.style.display = IS_EMBEDDED_DESKTOP ? 'inline-flex' : 'none';
+      if (mirrorBox) mirrorBox.checked = st.useMirror !== false;
+
+      const sourceLabel = { managed: '应用内扩展 (.venv_tts)', linked: '已关联本地环境', env: '环境变量指定', none: '未配置' }[st.source] || '未配置';
+      const devLabel = st.device ? st.device.toUpperCase() : '—';
+      if (srcEl) srcEl.textContent = sourceLabel;
+      if (devEl) devEl.textContent = devLabel;
+      if (sizeEl) sizeEl.textContent = formatBytesHuman(st.sizeBytes);
+      if (pathEl) {
+        pathEl.textContent = st.pythonPath || st.managedVenvDir || '—';
+        pathEl.title = st.pythonPath || st.managedVenvDir || '';
+      }
+
+      if (st.installing) {
+        if (headBadge) { headBadge.textContent = '安装中'; headBadge.className = 'tag mono tag-active'; }
+        if (pill) { pill.textContent = '安装中'; pill.className = 'tag mono tag-active'; }
+        if (hint) hint.style.display = 'none';
+        if (instBtn) instBtn.style.display = 'none';
+        if (cancelBtn) cancelBtn.style.display = 'inline-flex';
+        if (linkBtn) linkBtn.disabled = true;
+        if (unlinkBtn) unlinkBtn.style.display = 'none';
+        if (remBtn) remBtn.style.display = 'none';
+        setVoiceProgressStep(st.step || 'venv');
+      } else if (st.installed) {
+        const badgeText = st.device ? `已就绪 · ${devLabel}` : '已就绪';
+        if (headBadge) { headBadge.textContent = badgeText; headBadge.className = 'tag mono tag-active'; }
+        if (pill) { pill.textContent = badgeText; pill.className = 'tag mono tag-active'; }
+        if (hint) hint.style.display = 'none';
+        if (instBtn) instBtn.style.display = 'none';
+        if (cancelBtn) cancelBtn.style.display = 'none';
+        if (linkBtn) { linkBtn.disabled = false; linkBtn.textContent = '更换环境'; }
+        if (unlinkBtn) unlinkBtn.style.display = st.source === 'linked' ? 'inline-flex' : 'none';
+        if (remBtn) remBtn.style.display = st.sizeBytes > 0 ? 'inline-flex' : 'none';
+      } else {
+        if (headBadge) { headBadge.textContent = '未安装'; headBadge.className = 'tag mono'; }
+        if (pill) { pill.textContent = '未安装'; pill.className = 'tag mono'; }
+        if (hint) hint.style.display = 'flex';
+        if (instBtn) { instBtn.style.display = 'inline-flex'; instBtn.disabled = false; }
+        if (cancelBtn) cancelBtn.style.display = 'none';
+        if (linkBtn) { linkBtn.disabled = false; linkBtn.textContent = '关联已有环境'; }
+        if (unlinkBtn) unlinkBtn.style.display = 'none';
+        if (remBtn) remBtn.style.display = st.sizeBytes > 0 ? 'inline-flex' : 'none';
+      }
+    }
+
+    function setVoiceProgressStep(step, message) {
+      const wrap = document.getElementById('vext-progress-wrap');
+      const label = document.getElementById('vext-progress-label');
+      const tag = document.getElementById('vext-progress-step-tag');
+      const s1 = document.getElementById('vext-step-venv');
+      const s2 = document.getElementById('vext-step-deps');
+      const s3 = document.getElementById('vext-step-verify');
+      if (!wrap) return;
+      wrap.style.display = 'flex';
+      const order = { venv: 1, deps: 2, verify: 3, done: 3, error: 0 };
+      const idx = order[step] || 1;
+      if (tag) tag.textContent = step === 'done' ? '完成' : (step === 'error' ? '失败' : `${idx}/3`);
+      if (label && message) label.textContent = message;
+      const doneCol = 'var(--color-accent)';
+      const errCol = 'var(--color-danger)';
+      const idleCol = 'var(--border-default)';
+      if (s1) s1.style.background = step === 'error' ? errCol : (idx >= 1 ? doneCol : idleCol);
+      if (s2) s2.style.background = step === 'error' ? idleCol : (idx >= 2 ? doneCol : idleCol);
+      if (s3) s3.style.background = step === 'error' ? idleCol : (idx >= 3 ? doneCol : idleCol);
+    }
+
+    function handleVoiceExtEvent(evt) {
+      const logBox = document.getElementById('vext-log-box');
+      if (evt.type === 'step') {
+        setVoiceProgressStep(evt.step, evt.message || '安装中…');
+      } else if (evt.type === 'log' && evt.line) {
+        if (logBox) {
+          logBox.textContent += (logBox.textContent ? '\n' : '') + evt.line;
+          if (logBox.textContent.length > 18000) {
+            logBox.textContent = logBox.textContent.slice(-14000);
+          }
+          logBox.scrollTop = logBox.scrollHeight;
+        }
+      } else if (evt.type === 'done') {
+        setVoiceProgressStep('done', evt.message || '克隆引擎已就绪');
+        showVoiceExtFeedback('克隆引擎安装完成，现在可以添加或试听你的专属克隆音色了。', 'success');
+        if (evt.status) renderVoiceExtStatus(evt.status);
+        loadCustomVoicesList();
+      } else if (evt.type === 'error') {
+        setVoiceProgressStep('error', evt.message || '安装未完成');
+        showVoiceExtFeedback(evt.message || '安装失败，请查看下方日志。', 'error');
+        refreshVoiceExtStatus();
+      }
+    }
+
+    async function refreshVoiceExtStatus() {
+      const st = await callHostVoiceExt('status');
+      renderVoiceExtStatus(st);
+    }
+
+    async function loadCustomVoicesList() {
+      const list = document.getElementById('vext-custom-list');
+      if (!list) return;
+      try {
+        const res = await fetch('/api/custom-voices');
+        const data = await res.json();
+        const items = Array.isArray(data.voices) ? data.voices : [];
+        if (items.length === 0) {
+          list.innerHTML = '<div style="padding: 16px; border: 1px dashed var(--border-default); border-radius: var(--r-control); text-align: center; font-size: 12px; color: var(--text-muted);">还没有添加克隆音色。在下方上传一段 5~15 秒的干净人声即可创建。</div>';
+          return;
+        }
+        list.innerHTML = items.map(v => {
+          const isConfirm = _voiceDeleteConfirmId === v.id;
+          const durTxt = v.duration > 0 ? `${v.duration.toFixed(1)}s` : (v.exists ? '已就绪' : '缺少音频');
+          return `
+            <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control);">
+              <div style="min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px;">
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                  <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">${escapeHtml(v.name)}</span>
+                  <span class="tag mono">${escapeHtml(durTxt)}</span>
+                  <span style="font-size: 11px; color: var(--text-muted);">${escapeHtml(v.role || '')}</span>
+                </div>
+                <div style="font-size: 11.5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(v.ref_text || '')}">参考文本：${escapeHtml(v.ref_text || '')}</div>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+                ${isConfirm
+                  ? `<button type="button" class="btn btn-sm" onclick="_voiceDeleteConfirmId=null;loadCustomVoicesList()">取消</button>
+                     <button type="button" class="btn btn-sm" style="color: var(--color-danger); border-color: var(--color-danger);" onclick="confirmDeleteCustomVoice('${escapeHtml(v.id)}')">确认删除</button>`
+                  : `<button type="button" class="btn btn-sm" onclick="previewCustomVoiceInModal('${escapeHtml(v.id)}')">试听</button>
+                     <button type="button" class="btn btn-sm" style="color: var(--color-danger);" onclick="_voiceDeleteConfirmId='${escapeHtml(v.id)}';loadCustomVoicesList()">删除</button>`}
+              </div>
+            </div>`;
+        }).join('');
+      } catch (e) {
+        list.innerHTML = '<div style="font-size: 12px; color: var(--color-danger);">加载克隆音色列表失败</div>';
+      }
+    }
+
+    function openVoiceExtModal(defaultTab) {
+      document.getElementById('voice-ext-modal').style.display = 'flex';
+      _voiceDeleteConfirmId = null;
+      switchVoiceExtTab(defaultTab || 'voices');
+      loadCustomVoicesList();
+      refreshVoiceExtStatus();
+    }
+
+    function closeVoiceExtModal() {
+      document.getElementById('voice-ext-modal').style.display = 'none';
+    }
+
+    function handleVoiceAudioPick(files) {
+      const info = document.getElementById('vext-audio-picked-info');
+      if (!files || !files.length) return;
+      const f = files[0];
+      if (f.size > 20 * 1024 * 1024) {
+        _voiceAudioPicked = null;
+        if (info) info.textContent = '文件超过 20 MB，请换更短的片段';
+        return;
+      }
+      _voiceAudioPicked = f;
+      if (info) info.textContent = `${f.name} (${formatBytesHuman(f.size)})`;
+    }
+
+    function fileToBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('读取音频文件失败'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function submitNewCustomVoice() {
+      const name = document.getElementById('vext-name-input').value.trim();
+      const role = document.getElementById('vext-role-input').value.trim();
+      const refText = document.getElementById('vext-reftext-input').value.trim();
+      if (!name) return showVoiceExtFeedback('请输入音色名称。', 'error');
+      if (!_voiceAudioPicked) return showVoiceExtFeedback('请先选择一个参考音频文件。', 'error');
+      if (!refText) return showVoiceExtFeedback('请输入与参考音频内容一致的文字。', 'error');
+
+      const btn = document.getElementById('vext-save-voice-btn');
+      btn.disabled = true;
+      btn.textContent = '转码保存中…';
+      showVoiceExtFeedback('');
+      try {
+        const audioBase64 = await fileToBase64(_voiceAudioPicked);
+        const res = await fetch('/api/custom-voices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name,
+            role: role || '专属克隆音色',
+            refText,
+            filename: _voiceAudioPicked.name,
+            audioBase64,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || '添加失败');
+        }
+        document.getElementById('vext-name-input').value = '';
+        document.getElementById('vext-role-input').value = '';
+        document.getElementById('vext-reftext-input').value = '';
+        document.getElementById('vext-audio-file').value = '';
+        _voiceAudioPicked = null;
+        document.getElementById('vext-audio-picked-info').textContent = '未选择文件（支持 wav / mp3 / m4a / flac，≤ 20 MB）';
+        showVoiceExtFeedback(`已添加音色「${name}」，已同步到主界面音色列表。`, 'success');
+        await loadCustomVoicesList();
+        await loadVoices();
+      } catch (e) {
+        showVoiceExtFeedback(e.message || '添加音色失败', 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存并添加音色';
+      }
+    }
+
+    async function confirmDeleteCustomVoice(id) {
+      _voiceDeleteConfirmId = null;
+      try {
+        const res = await fetch('/api/custom-voices/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw new Error(data.error || '删除失败');
+        showVoiceExtFeedback('已删除克隆音色。', 'success');
+        await loadCustomVoicesList();
+        await loadVoices();
+      } catch (e) {
+        showVoiceExtFeedback(e.message || '删除失败', 'error');
+      }
+    }
+
+    function previewCustomVoiceInModal(id) {
+      if (!_voiceExtStatus || !_voiceExtStatus.installed) {
+        switchVoiceExtTab('engine');
+        showVoiceExtFeedback('请先安装或关联本地克隆引擎，再试听专属音色。', 'error');
+        return;
+      }
+      const p = document.getElementById('voice-previewer');
+      p.src = `/api/preview-voice?voice=${encodeURIComponent(id)}&t=${Date.now()}`;
+      p.play().catch(() => {});
+    }
+
+    async function startVoiceExtInstall() {
+      const useMirror = document.getElementById('vext-mirror-toggle').checked;
+      const logBox = document.getElementById('vext-log-box');
+      if (logBox) logBox.textContent = '';
+      showVoiceExtFeedback('');
+      setVoiceProgressStep('venv', '正在创建独立 Python 环境…');
+      document.getElementById('vext-install-btn').style.display = 'none';
+      document.getElementById('vext-cancel-btn').style.display = 'inline-flex';
+      const res = await callHostVoiceExt('install', { useMirror });
+      if (res && res.status) renderVoiceExtStatus(res.status);
+      if (res && !res.ok) {
+        showVoiceExtFeedback(res.error || '安装失败', 'error');
+      }
+    }
+
+    async function cancelVoiceExtInstall() {
+      await callHostVoiceExt('cancel');
+      showVoiceExtFeedback('正在取消安装…', 'info');
+    }
+
+    async function linkExistingVoiceEnv() {
+      showVoiceExtFeedback('');
+      const btn = document.getElementById('vext-link-btn');
+      btn.disabled = true;
+      btn.textContent = '校验中…';
+      try {
+        const res = await callHostVoiceExt('link');
+        if (res && res.canceled) return;
+        if (res && res.ok) {
+          if (res.status) renderVoiceExtStatus(res.status);
+          showVoiceExtFeedback('已关联本地克隆环境，无需重启即可使用。', 'success');
+        } else {
+          showVoiceExtFeedback((res && res.error) || '关联失败', 'error');
+        }
+      } finally {
+        btn.disabled = false;
+        refreshVoiceExtStatus();
+      }
+    }
+
+    async function unlinkVoiceEnv() {
+      const res = await callHostVoiceExt('unlink');
+      if (res && res.status) renderVoiceExtStatus(res.status);
+      showVoiceExtFeedback('已解除外部环境关联（未删除原环境文件）。', 'info');
+    }
+
+    async function confirmRemoveVoiceEnv() {
+      if (!confirm('确定卸载应用内安装的克隆引擎 (.venv_tts) 吗？\n\n「我的音色」里的参考录音和 voices.json 会完整保留。')) return;
+      const res = await callHostVoiceExt('remove');
+      if (res && res.ok) {
+        if (res.status) renderVoiceExtStatus(res.status);
+        showVoiceExtFeedback('已卸载克隆引擎，参考录音已保留。', 'success');
+      } else {
+        showVoiceExtFeedback((res && res.error) || '卸载失败', 'error');
+      }
+    }
+
+    async function toggleVoiceExtMirror(checked) {
+      await callHostVoiceExt('set-mirror', { useMirror: checked });
+    }
+
+    async function openVoiceCustomDir() {
+      await callHostVoiceExt('open-dir');
     }
 
     // ============ V3.5 多音字发音纠偏词典管理 ============
@@ -2884,6 +3474,30 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             self.wfile.write(json.dumps(get_all_voices(), ensure_ascii=False).encode("utf-8"))
             return
 
+        elif path == "/api/custom-voices":
+            entries = read_custom_voices_raw()
+            out = []
+            for cv in entries:
+                ref_name = str(cv.get("ref_audio") or "").strip()
+                ref_path = (CUSTOM_VOICE_DIR / ref_name) if ref_name else None
+                exists = bool(ref_path and ref_path.is_file())
+                dur = get_video_duration(str(ref_path)) if exists else 0.0
+                out.append({
+                    "id": str(cv.get("id") or ""),
+                    "name": str(cv.get("name") or ""),
+                    "role": str(cv.get("role") or "专属克隆音色"),
+                    "tag": str(cv.get("tag") or "F5-TTS · 本地克隆"),
+                    "ref_audio": ref_name,
+                    "ref_text": str(cv.get("ref_text") or ""),
+                    "exists": exists,
+                    "duration": round(dur, 1) if dur > 0 else 0.0,
+                })
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps({"voices": out, "customVoiceDir": str(CUSTOM_VOICE_DIR)}, ensure_ascii=False).encode("utf-8"))
+            return
+
         elif path == "/api/llm-config":
             cfg = load_llm_config()
             self.send_response(200)
@@ -2921,7 +3535,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                             "--ref-audio", str(ref_audio),
                             "--ref-text", ref_text
                         ]
-                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+                        subprocess.run(cmd, env=get_custom_tts_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
                     else:
                         if voice_entry.get("lang") == "en":
                             text = f"Hi! I'm {voice_entry['name']}, ready to narrate your software tutorial."
@@ -3288,6 +3902,112 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"success": ok, "message": msg}, ensure_ascii=False).encode("utf-8"))
                 return
 
+            elif path == "/api/custom-voices":
+                data = self._read_json_body()
+                name = str(data.get("name") or "").strip()[:32]
+                role = str(data.get("role") or "专属克隆音色").strip()[:32] or "专属克隆音色"
+                tag = str(data.get("tag") or "F5-TTS · 本地克隆").strip()[:32] or "F5-TTS · 本地克隆"
+                ref_text = str(data.get("refText") or "").strip()
+                filename = str(data.get("filename") or "sample.wav").strip()
+                audio_b64 = str(data.get("audioBase64") or "").strip()
+                if not name:
+                    raise ValueError("请输入音色名称")
+                if not ref_text:
+                    raise ValueError("请输入参考音频里对应的文字内容")
+                if not audio_b64:
+                    raise ValueError("请先上传参考音频文件（建议 5~15 秒干净人声）")
+                if "," in audio_b64 and audio_b64.startswith("data:"):
+                    audio_b64 = audio_b64.split(",", 1)[1]
+                raw_bytes = base64.b64decode(audio_b64)
+                if len(raw_bytes) > 20 * 1024 * 1024:
+                    raise ValueError("参考音频不能超过 20 MB")
+                ext = Path(filename).suffix.lower()
+                if ext not in (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".webm", ".aac"):
+                    raise ValueError("仅支持 wav / mp3 / m4a / flac / ogg / webm / aac 格式")
+                if not shutil.which("ffmpeg"):
+                    raise RuntimeError("未检测到 FFmpeg，无法转码参考音频")
+
+                voice_id = f"clone_{uuid.uuid4().hex[:8]}"
+                tmp_in = UPLOADS_DIR / f"{voice_id}{ext}"
+                out_name = f"{voice_id}.wav"
+                out_wav = CUSTOM_VOICE_DIR / out_name
+                tmp_in.write_bytes(raw_bytes)
+                try:
+                    conv = subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-i", str(tmp_in),
+                            "-ac", "1", "-ar", "24000", "-sample_fmt", "s16",
+                            str(out_wav),
+                        ],
+                        capture_output=True, text=True, timeout=45,
+                    )
+                    if conv.returncode != 0 or not out_wav.exists():
+                        raise RuntimeError("音频转码失败，请确认文件未损坏")
+                    dur = get_video_duration(str(out_wav))
+                    if dur < 1.5:
+                        out_wav.unlink(missing_ok=True)
+                        raise ValueError(f"参考音频太短（仅 {dur:.1f}s），请提供 5~15 秒的清晰人声")
+                    if dur > 45.0:
+                        out_wav.unlink(missing_ok=True)
+                        raise ValueError(f"参考音频太长（{dur:.1f}s），请裁剪到 5~15 秒（最多 45 秒）")
+                finally:
+                    tmp_in.unlink(missing_ok=True)
+
+                entries = read_custom_voices_raw()
+                new_entry = {
+                    "id": voice_id,
+                    "name": name,
+                    "role": role,
+                    "tag": tag,
+                    "ref_audio": out_name,
+                    "ref_text": ref_text,
+                }
+                entries.insert(0, new_entry)
+                write_custom_voices_raw(entries)
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True, "voice": {**new_entry, "exists": True, "duration": round(dur, 1)}}, ensure_ascii=False).encode("utf-8"))
+                return
+
+            elif path == "/api/custom-voices/delete":
+                data = self._read_json_body()
+                target_id = str(data.get("id") or "").strip()
+                if not target_id:
+                    raise ValueError("缺少音色 id")
+                entries = read_custom_voices_raw()
+                kept = []
+                removed = None
+                for cv in entries:
+                    if str(cv.get("id") or "") == target_id and removed is None:
+                        removed = cv
+                    else:
+                        kept.append(cv)
+                if not removed:
+                    raise ValueError("未找到指定克隆音色")
+                write_custom_voices_raw(kept)
+                ref_name = str(removed.get("ref_audio") or "").strip()
+                if ref_name:
+                    ref_p = (CUSTOM_VOICE_DIR / ref_name).resolve()
+                    try:
+                        if ref_p.parent == CUSTOM_VOICE_DIR.resolve() and ref_p.exists():
+                            # Avoid deleting shared sample audio used by another voice entry
+                            still_used = any(str(cv.get("ref_audio") or "").strip() == ref_name for cv in kept)
+                            if not still_used:
+                                ref_p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                # Clean cached preview audio if present
+                safe_vid = re.sub(r"[^a-zA-Z0-9_\-]", "", target_id)
+                if safe_vid:
+                    (OUTPUT_DIR / f"preview_{safe_vid}.mp3").unlink(missing_ok=True)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True}, ensure_ascii=False).encode("utf-8"))
+                return
+
             elif path == "/api/ai-adapt-script":
                 data = self._read_json_body()
                 text = str(data.get("text") or "")
@@ -3427,7 +4147,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     ]
                     custom_tts_timeout = max(900, min(3600, 300 + int(len(script) * 0.8)))
                     try:
-                        run_res = subprocess.run(cmd, capture_output=True, text=True, timeout=custom_tts_timeout)
+                        run_res = subprocess.run(cmd, env=get_custom_tts_env(), capture_output=True, text=True, timeout=custom_tts_timeout)
                     except subprocess.TimeoutExpired:
                         raise RuntimeError(f"专属音色神经推理超时（超过 {custom_tts_timeout} 秒），请检查运行日志或切换内置标准音色")
                     if run_res.returncode != 0:

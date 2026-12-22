@@ -580,6 +580,36 @@ interface Window {
 				exportedVideoPath?: string | null;
 			}) => Promise<{ ok: boolean; handoffPath?: string; error?: string }>;
 			stop: () => Promise<{ ok: boolean }>;
+			voiceExtStatus: () => Promise<import("./studioSidecar").VoiceExtStatus>;
+			voiceExtInstall: (opts?: { useMirror?: boolean }) => Promise<{
+				ok: boolean;
+				error?: string;
+				status?: import("./studioSidecar").VoiceExtStatus;
+			}>;
+			voiceExtCancel: () => Promise<{ ok: boolean }>;
+			voiceExtLink: (explicitPath?: string) => Promise<{
+				ok: boolean;
+				canceled?: boolean;
+				error?: string;
+				status?: import("./studioSidecar").VoiceExtStatus;
+			}>;
+			voiceExtUnlink: () => Promise<{
+				ok: boolean;
+				status: import("./studioSidecar").VoiceExtStatus;
+			}>;
+			voiceExtRemove: () => Promise<{
+				ok: boolean;
+				error?: string;
+				status?: import("./studioSidecar").VoiceExtStatus;
+			}>;
+			voiceExtSetMirror: (useMirror: boolean) => Promise<{
+				ok: boolean;
+				status: import("./studioSidecar").VoiceExtStatus;
+			}>;
+			voiceExtOpenDir: () => Promise<{ ok: boolean; path: string }>;
+			onVoiceExtEvent: (
+				callback: (event: import("./studioSidecar").VoiceExtEvent) => void,
+			) => () => void;
 		};
 		// CLI mode (hidden runner windows; see electron/cli/)
 		cliGetRequest: () => Promise<import("../src/lib/cliContracts").CliRequest>;
