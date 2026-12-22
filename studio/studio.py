@@ -237,6 +237,14 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
       --font-display: "Geist", system-ui, -apple-system, "PingFang SC", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
       --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+
+      --r-card: 12px;
+      --r-control: 8px;
+      --r-tag: 4px;
+      --r-round: 50%;
+      --backdrop-modal: rgba(10, 13, 18, 0.72);
+      --backdrop-picker: rgba(10, 13, 18, 0.86);
+      --bg-overlay: rgba(10, 13, 18, 0.88);
     }
 
     [data-theme="light"] {
@@ -273,6 +281,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       --color-warning-subtle: rgba(217, 119, 6, 0.10);
       --color-danger: #dc2626;
       --color-danger-subtle: rgba(220, 38, 38, 0.10);
+
+      --backdrop-modal: rgba(15, 23, 42, 0.42);
+      --backdrop-picker: rgba(15, 23, 42, 0.72);
+      --bg-overlay: rgba(234, 238, 243, 0.92);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -287,8 +299,20 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       -webkit-font-smoothing: antialiased;
     }
     .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-    ::-webkit-scrollbar { width: 5px; height: 5px; }
-    ::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: 3px; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: var(--r-tag); }
+
+    :is(button, a, input, select, textarea, summary, .voice-card, .media-lib-card, .storyboard-phase-card):focus-visible {
+      outline: 2px solid var(--color-accent);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
 
     /* SVG Icons */
     .icon {
@@ -310,14 +334,17 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       align-items: center;
       justify-content: center;
       gap: 6px;
-      padding: 6px 12px;
-      border-radius: 6px;
+      min-height: 32px;
+      padding: 0 12px;
+      border-radius: var(--r-control);
       font-size: 12px;
       font-weight: 500;
       border: 1px solid var(--border-default);
-      background: var(--bg-surface-raised);
+      background: var(--bg-surface);
       color: var(--text-primary);
       cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
       transition-property: transform, background-color, border-color, box-shadow, color;
       transition-duration: 150ms;
       transition-timing-function: ease-out;
@@ -329,15 +356,16 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       border-color: var(--text-muted);
     }
     .btn:active:not(:disabled) {
-      transform: scale(0.96);
+      transform: scale(0.97);
     }
     .btn:disabled {
       opacity: 0.45;
       cursor: not-allowed;
     }
     .btn-sm {
-      padding: 4px 8px;
-      font-size: 11px;
+      min-height: 28px;
+      padding: 0 10px;
+      font-size: 11.5px;
     }
     .btn-primary {
       background: var(--color-accent);
@@ -365,34 +393,38 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     /* Concentric Surface Cards */
     .card {
       background: var(--bg-surface);
-      border-radius: 12px;
+      border-radius: var(--r-card);
       box-shadow: var(--card-shadow);
       position: relative;
     }
     .card-header {
-      padding: 10px 14px;
+      padding: 12px 16px;
       border-bottom: 1px solid var(--border-subtle);
       background: var(--bg-header);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      border-top-left-radius: 12px;
-      border-top-right-radius: 12px;
+      gap: 12px;
+      border-top-left-radius: var(--r-card);
+      border-top-right-radius: var(--r-card);
     }
 
     /* Tags & Pills */
     .tag {
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 10.5px;
+      line-height: 1.2;
       font-variant-numeric: tabular-nums;
-      padding: 2px 7px;
-      border-radius: 4px;
+      padding: 3px 7px;
+      border-radius: var(--r-tag);
       background: var(--bg-surface-raised);
       color: var(--text-secondary);
       border: 1px solid var(--border-subtle);
       display: inline-flex;
       align-items: center;
       gap: 4px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .tag-active {
       background: var(--color-accent-subtle);
@@ -403,8 +435,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
     /* Interactive Voice Card */
     .voice-card {
-      padding: 8px 10px;
-      border-radius: 8px;
+      padding: 10px 12px;
+      border-radius: var(--r-control);
       cursor: pointer;
       border: 1px solid var(--border-subtle);
       background: var(--bg-surface-raised);
@@ -429,7 +461,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     .play-btn {
       width: 24px;
       height: 24px;
-      border-radius: 50%;
+      border-radius: var(--r-round);
       border: 1px solid var(--border-default);
       background: var(--bg-surface);
       color: var(--text-primary);
@@ -461,14 +493,14 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     /* Grid Layout */
     .workbench-grid {
       display: grid;
-      grid-template-columns: 460px 1fr;
-      gap: 16px;
-      max-width: 1400px;
+      grid-template-columns: 480px minmax(0, 1fr);
+      gap: 20px;
+      max-width: 1440px;
       margin: 0 auto;
-      padding: 16px 20px 40px;
+      padding: 20px 24px 48px;
     }
-    @media (max-width: 1024px) {
-      .workbench-grid { grid-template-columns: 1fr; }
+    @media (max-width: 1080px) {
+      .workbench-grid { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
 </head>
@@ -484,7 +516,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </button>
         <span id="studio-brand-text" style="font-weight: 700; font-size: 13px; letter-spacing: 0.5px; color: var(--text-primary);">OPENSCREEN STUDIO</span>
         <span class="tag mono tag-active" style="font-size: 10px;" id="studio-ver-tag">V4.0</span>
-        <select id="history-project-select" onchange="loadHistoryProject(this.value)" title="一键回载历史项目快照（还原视频、文案、分镜秒数、打码区间与音色）" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 3px 8px; font-size: 11px; max-width: 240px; outline: none; cursor: pointer;">
+        <select id="history-project-select" onchange="loadHistoryProject(this.value)" title="一键回载历史项目快照（还原视频、文案、分镜秒数、打码区间与音色）" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 4px 10px; font-size: 11.5px; max-width: 240px; min-height: 28px; outline: none; cursor: pointer;">
           <option value="">📂 历史项目回载 (0)</option>
         </select>
       </div>
@@ -496,14 +528,14 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <span id="theme-text">深色模式</span>
         </button>
         <span class="mono">Engine: F5-TTS · Edge-TTS · OpenScreen</span>
-        <span style="display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--color-success);" title="服务在线"></span>
+        <span style="display: inline-block; width: 6px; height: 6px; border-radius: var(--r-round); background: var(--color-success);" title="服务在线"></span>
       </div>
     </div>
   </header>
 
   <main class="workbench-grid">
     <!-- LEFT COLUMN: Video Monitor & Ingestion -->
-    <div style="display: flex; flex-direction: column; gap: 16px;">
+    <div style="display: flex; flex-direction: column; gap: 20px; min-width: 0;">
       
       <!-- Video Stage Card -->
       <section class="card" style="overflow: hidden;">
@@ -522,87 +554,87 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
         <div id="video-stage-wrap" style="background: #000; position: relative; min-height: 240px; display: flex; align-items: center; justify-content: center; outline: 1px solid var(--border-subtle); overflow: hidden;">
           <video id="stage-player" controls style="width: 100%; max-height: 320px; object-fit: contain; outline: none;"></video>
-          <div id="drop-overlay" style="display: none; position: absolute; inset: 0; background: rgba(9,11,16,0.92); border: 2px dashed var(--color-accent); align-items: center; justify-content: center; flex-direction: column; gap: 8px;">
+          <div id="drop-overlay" style="display: none; position: absolute; inset: 0; background: var(--bg-overlay); border: 2px dashed var(--color-accent); align-items: center; justify-content: center; flex-direction: column; gap: 8px;">
             <span style="font-weight: 500; font-size: 13px; color: var(--text-primary);">松开鼠标以载入视频文件</span>
           </div>
         </div>
 
         <!-- V3.2 Privacy Blur Interval Bar -->
-        <div style="padding: 8px 14px; background: var(--bg-surface); border-top: 1px solid var(--border-subtle);">
-          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-            <span style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">🛡️ 区间隐私高斯模糊 (人脸/邮箱脱敏)</span>
-            <div style="display: flex; gap: 6px;">
-              <button class="btn btn-sm btn-primary" id="btn-draw-blur" onclick="openBlurModal()" style="font-size: 10px; padding: 2px 9px;">⛶ 放大画面精准框选</button>
-              <button class="btn btn-sm" onclick="addQuickBlurZone()" style="font-size: 10px; padding: 2px 8px;">+ 手动填区间</button>
+        <div style="padding: 12px 16px; background: var(--bg-surface); border-top: 1px solid var(--border-subtle);">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+            <span style="font-size: 11.5px; font-weight: 600; color: var(--text-secondary);">🛡️ 区间隐私高斯模糊 (人脸/邮箱脱敏)</span>
+            <div style="display: flex; gap: 8px; flex-shrink: 0;">
+              <button class="btn btn-sm btn-primary" id="btn-draw-blur" onclick="openBlurModal()" style="font-size: 11px;">⛶ 放大画面精准框选</button>
+              <button class="btn btn-sm" onclick="addQuickBlurZone()" style="font-size: 11px;">+ 手动填区间</button>
             </div>
           </div>
-          <div id="privacy-blur-list" style="display: flex; flex-direction: column; gap: 4px; margin-top: 6px;">
+          <div id="privacy-blur-list" style="display: flex; flex-direction: column; gap: 6px; margin-top: 8px;">
             <!-- Dynamic blur rules -->
           </div>
         </div>
 
         <!-- Video Beat Strip -->
-        <div style="padding: 12px 14px; background: var(--bg-header); border-top: 1px solid var(--border-subtle);">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <span class="mono" style="font-size: 11px; font-weight: 600; color: var(--text-primary);">OpenScreen 运镜与交互节拍：</span>
-              <span id="beats-breakdown-text" class="mono" style="font-size: 10px; color: var(--text-secondary);">检测中...</span>
+        <div style="padding: 16px; background: var(--bg-header); border-top: 1px solid var(--border-subtle);">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px;">
+            <div style="display: flex; flex-direction: column; gap: 2px; min-width: 0;">
+              <span class="mono" style="font-size: 11.5px; font-weight: 600; color: var(--text-primary); white-space: nowrap;">OpenScreen 运镜与交互节拍</span>
+              <span id="beats-breakdown-text" class="mono" style="font-size: 10.5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">检测中...</span>
             </div>
-            <span id="beats-count-badge" class="tag mono tag-active" style="font-size: 10px;">0 处动作</span>
+            <span id="beats-count-badge" class="tag mono tag-active" style="font-size: 10.5px;">0 处动作</span>
           </div>
 
           <!-- Interactive Timeline Track -->
           <div id="beats-timeline-bar" 
-               style="height: 28px; background: var(--bg-well); border-radius: 6px; position: relative; overflow: hidden; border: 1px solid var(--border-subtle); cursor: pointer;"
+               style="height: 28px; background: var(--bg-well); border-radius: var(--r-control); position: relative; overflow: hidden; border: 1px solid var(--border-subtle); cursor: pointer;"
                title="点击时间轴任意位置可跳转播放">
-            <div id="timeline-playhead" style="position: absolute; top:0; bottom:0; width: 2px; background: #ef4444; z-index: 10; pointer-events: none; left: 0%; box-shadow: 0 0 6px #ef4444;"></div>
+            <div id="timeline-playhead" style="position: absolute; top:0; bottom:0; width: 2px; background: var(--color-danger); z-index: 10; pointer-events: none; left: 0%; box-shadow: 0 0 6px var(--color-danger);"></div>
           </div>
 
           <!-- Interactive Storyboard Phases Track -->
-          <div id="phases-storyboard-bar" style="display: flex; gap: 4px; margin-top: 6px; min-height: 24px;" title="分镜阶段条：点击分镜可跳转播放">
+          <div id="phases-storyboard-bar" style="display: flex; gap: 6px; margin-top: 8px; min-height: 26px; overflow-x: auto;" title="分镜阶段条：点击分镜可跳转播放">
             <!-- Dynamic phase blocks -->
           </div>
 
           <!-- Mini Beat Chips Row -->
-          <div id="beats-chips-container" style="display: flex; gap: 6px; overflow-x: auto; margin-top: 8px; padding-bottom: 2px;">
+          <div id="beats-chips-container" style="display: flex; gap: 6px; overflow-x: auto; margin-top: 10px; padding-bottom: 2px;">
             <!-- Dynamic chips -->
           </div>
         </div>
       </section>
 
       <!-- Video Library Drawer -->
-      <section class="card" style="padding: 12px 14px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-          <span style="font-weight: 600; font-size: 12px; color: var(--text-primary);">录屏媒体库</span>
+      <section class="card" style="padding: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 6px;">
+          <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">录屏媒体库</span>
           <button class="btn btn-sm" onclick="fetchRecordings()">
             <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
             <span>刷新</span>
           </button>
         </div>
-        <div style="font-size: 10.5px; color: var(--text-muted); margin-bottom: 10px;">
+        <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.5;">
           自动读取下载目录的 OpenScreen 导出成片与已导入视频，点击直接切换载入
         </div>
-        <div id="media-library-list" style="max-height: 210px; overflow-y: auto; padding-right: 2px;">
+        <div id="media-library-list" style="max-height: 220px; overflow-y: auto; padding-right: 4px;">
           <!-- Dynamically populated -->
         </div>
       </section>
 
       <!-- Voice Calibration Rack -->
-      <section class="card" style="padding: 14px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-          <span style="font-weight: 600; font-size: 12px; color: var(--text-primary);">解说音色与语速</span>
+      <section class="card" style="padding: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px;">
+          <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">解说音色与语速</span>
           <span class="tag mono" id="speed-meter">4.3 字/秒</span>
         </div>
 
-        <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;" id="voice-rack">
+        <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;" id="voice-rack">
           <!-- Dynamically populated -->
         </div>
 
-        <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between;">
-          <span style="color: var(--text-secondary); font-size: 12px;">播报语速微调基准：</span>
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <input type="range" id="rate-slider" min="-20" max="30" step="5" value="0" style="accent-color: var(--color-accent); width: 110px; cursor: pointer;" oninput="updateSpeedMeter(this.value)">
-            <span class="mono" id="rate-label" style="font-size: 11px; width: 36px; text-align: right;">0%</span>
+        <div style="margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+          <span style="color: var(--text-secondary); font-size: 12px;">播报语速微调基准</span>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <input type="range" id="rate-slider" min="-20" max="30" step="5" value="0" style="accent-color: var(--color-accent); width: 120px; cursor: pointer;" oninput="updateSpeedMeter(this.value)">
+            <span class="mono" id="rate-label" style="font-size: 11.5px; width: 38px; text-align: right;">0%</span>
           </div>
         </div>
       </section>
@@ -610,7 +642,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     </div>
 
     <!-- RIGHT COLUMN: AI Script Director & Synthesis Deck -->
-    <div style="display: flex; flex-direction: column; gap: 16px;">
+    <div style="display: flex; flex-direction: column; gap: 20px; min-width: 0;">
       
       <!-- Script Director Console -->
       <section class="card" style="display: flex; flex-direction: column; flex: 1;">
@@ -623,9 +655,9 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
 
         <!-- Command Bar -->
-        <div style="padding: 10px 14px; background: var(--bg-header); border-bottom: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <button class="btn btn-primary" id="btn-adapt-script" onclick="triggerSmartAdaptScript()" disabled style="opacity: 0.45; cursor: not-allowed; font-weight: 600; padding: 7px 16px; font-size: 12px;">
+        <div style="padding: 12px 16px; background: var(--bg-header); border-bottom: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <button class="btn btn-primary" id="btn-adapt-script" onclick="triggerSmartAdaptScript()" disabled style="opacity: 0.45; cursor: not-allowed; font-weight: 600; padding: 0 16px; font-size: 12px;">
               智能拟合分镜文案
             </button>
             <span id="adapt-hint-badge" class="mono" style="font-size: 11px; color: var(--text-muted);">
@@ -633,66 +665,66 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             </span>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
-            <button class="btn btn-sm" onclick="openPronunciationModal()" style="display: flex; align-items: center; gap: 5px;" title="V3.5 多音字智能纠偏引擎：内置 130+ 教程高频多音词，支持自定义读音且不改字幕原文">
+            <button class="btn btn-sm" onclick="openPronunciationModal()" title="V3.5 多音字智能纠偏引擎：内置 130+ 教程高频多音词，支持自定义读音且不改字幕原文">
               <span>🗣️ 多音字纠偏</span>
-              <span id="pron-count-pill" class="tag mono tag-active" style="font-size: 10px; padding: 1px 5px;">130+</span>
+              <span id="pron-count-pill" class="tag mono tag-active" style="font-size: 10px; padding: 2px 6px;">130+</span>
             </button>
-            <button class="btn btn-sm" onclick="openLlmModal()" style="display: flex; align-items: center; gap: 6px;" title="绑定大模型并控制提示词风格与限制">
+            <button class="btn btn-sm" onclick="openLlmModal()" title="绑定大模型并控制提示词风格与限制">
               <svg class="icon" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
               <span>模型与提示词设置</span>
-              <span id="llm-status-pill" class="tag mono" style="font-size: 10px; padding: 1px 6px;">读取中...</span>
+              <span id="llm-status-pill" class="tag mono" style="font-size: 10px; padding: 2px 6px;">读取中...</span>
             </button>
           </div>
         </div>
 
         <!-- Script Editor -->
-        <div style="padding: 14px; flex: 1; display: flex; flex-direction: column;">
+        <div style="padding: 16px; flex: 1; display: flex; flex-direction: column; gap: 16px;">
           <!-- Storyboard & Narration Linkage Monitor Bar -->
-          <div id="storyboard-sync-monitor" style="margin-bottom: 12px; background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; display: none;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-              <span class="mono" style="font-size: 11px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
-                <span>分镜音画同步状态：</span>
+          <div id="storyboard-sync-monitor" style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px; display: none;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px;">
+              <span class="mono" style="font-size: 11.5px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
+                <span>分镜音画同步状态</span>
               </span>
-              <span id="storyboard-sync-summary" class="tag mono tag-active" style="font-size: 10px;">待润色拟合</span>
+              <span id="storyboard-sync-summary" class="tag mono tag-active" style="font-size: 10.5px;">待润色拟合</span>
             </div>
-            <div id="storyboard-phase-cards" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 6px;">
+            <div id="storyboard-phase-cards" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 8px;">
               <!-- Dynamic Cards -->
             </div>
           </div>
 
           <textarea id="script-textarea" 
                     placeholder="在此输入本段视频的操作要点草稿或步骤总结...&#10;例如：在左侧进入工单管理，点击新建工单，输入报修设备与故障现象，指定派发给张工并提交...&#10;&#10;输入后点击上方「智能拟合分镜文案」，系统将根据当前视频的运镜节奏与物理时长，自动生成音画严密卡点的分段解说词。"
-                    style="flex: 1; min-height: 280px; width: 100%; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px 14px; font-size: 13px; line-height: 1.75; color: var(--text-primary); resize: vertical; outline: none; font-family: var(--font-display);"
+                    style="flex: 1; min-height: 280px; width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); border-radius: var(--r-control); padding: 14px 16px; font-size: 13px; line-height: 1.75; color: var(--text-primary); resize: vertical; outline: none; font-family: var(--font-display);"
                     oninput="handleScriptInput()"></textarea>
 
           <!-- Timeline Budget Monitor Bar -->
-          <div style="margin-top: 12px; display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--bg-header); border-radius: 8px; border: 1px solid var(--border-subtle); flex-wrap: wrap; gap: 8px;">
-            <div style="display: flex; gap: 14px; font-size: 11px;" class="mono">
+          <div style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-header); border-radius: var(--r-control); border: 1px solid var(--border-subtle); flex-wrap: wrap; gap: 12px;">
+            <div style="display: flex; gap: 16px; font-size: 11.5px;" class="mono">
               <span id="char-count-text">字数: 0 字</span>
               <span id="speech-sec-text">朗读预估: 0.0s</span>
               <span id="delta-sec-text">时间偏差: 0.0s</span>
             </div>
-            <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-              <div style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary);">
-                <span>字幕样式:</span>
-                <select id="sub-fontsize-select" onchange="handleSubtitleModeChange()" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
+            <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
+              <div style="display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-secondary);">
+                <span>字幕样式</span>
+                <select id="sub-fontsize-select" onchange="handleSubtitleModeChange()" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); min-height: 28px; padding: 0 8px; font-size: 11.5px; outline: none; cursor: pointer;">
                   <option value="9.5">微缩 (9.5pt)</option>
                   <option value="10.5" selected>标准 (10.5pt 推荐)</option>
                   <option value="12">放大 (12.0pt)</option>
                   <option value="none">不压制字幕 (仅导出 SRT)</option>
                 </select>
               </div>
-              <div id="sub-extra-options-wrap" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-                <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="V3.6 零遮挡瘦身模式：原画面 100% 不缩放，底部外扩 96px 居中专属字幕槽，永不遮挡按钮与弹窗">
+              <div id="sub-extra-options-wrap" style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 11.5px; cursor: pointer; user-select: none; color: var(--text-primary);" title="V3.6 零遮挡瘦身模式：原画面 100% 不缩放，底部外扩 96px 居中专属字幕槽，永不遮挡按钮与弹窗">
                   <input type="checkbox" id="subtitle-dock-toggle" style="accent-color: var(--color-accent);">
                   <span>底部独立字幕槽 (零遮挡)</span>
                 </label>
-                <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer; user-select: none; color: var(--text-primary);" title="开启后将自动调用已绑定的 AI 大模型，将同步字幕翻译为双语对照字幕">
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 11.5px; cursor: pointer; user-select: none; color: var(--text-primary);" title="开启后将自动调用已绑定的 AI 大模型，将同步字幕翻译为双语对照字幕">
                   <input type="checkbox" id="bilingual-sub-toggle" onchange="handleBilingualToggle()" style="accent-color: var(--color-accent);">
                   <span>双语字幕</span>
                 </label>
-                <div id="bilingual-options-wrap" style="display: none; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary);">
-                  <select id="bilingual-lang-select" onchange="saveBilingualPrefs()" title="选择副字幕目标语言" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
+                <div id="bilingual-options-wrap" style="display: none; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-secondary);">
+                  <select id="bilingual-lang-select" onchange="saveBilingualPrefs()" title="选择副字幕目标语言" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); min-height: 28px; padding: 0 8px; font-size: 11.5px; outline: none; cursor: pointer;">
                     <option value="English">英语 (English)</option>
                     <option value="Japanese">日语 (日本語)</option>
                     <option value="Korean">韩语 (한국어)</option>
@@ -702,8 +734,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
                     <option value="German">德语 (Deutsch)</option>
                     <option value="custom">自定义语言...</option>
                   </select>
-                  <input type="text" id="bilingual-custom-lang" placeholder="如：泰语 / 印尼语" onchange="saveBilingualPrefs()" style="display: none; width: 108px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none;">
-                  <select id="bilingual-order-select" onchange="saveBilingualPrefs()" title="双语上下排布顺序" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 4px; padding: 2px 6px; font-size: 11px; outline: none; cursor: pointer;">
+                  <input type="text" id="bilingual-custom-lang" placeholder="如：泰语 / 印尼语" onchange="saveBilingualPrefs()" style="display: none; width: 120px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); min-height: 28px; padding: 0 8px; font-size: 11.5px; outline: none;">
+                  <select id="bilingual-order-select" onchange="saveBilingualPrefs()" title="双语上下排布顺序" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); min-height: 28px; padding: 0 8px; font-size: 11.5px; outline: none; cursor: pointer;">
                     <option value="orig_top">上原文 · 下译文</option>
                     <option value="trans_top">上译文 · 下原文</option>
                   </select>
@@ -714,8 +746,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
 
         <!-- Master Synthesis Deck -->
-        <div style="padding: 14px; border-top: 1px solid var(--border-subtle); background: var(--bg-header); border-bottom-left-radius: 12px; border-bottom-right-radius: 12px;">
-          <button id="render-master-btn" class="btn btn-primary" style="width: 100%; padding: 11px; font-size: 13px;" onclick="startMasterSynthesis()">
+        <div style="padding: 16px; border-top: 1px solid var(--border-subtle); background: var(--bg-header); border-bottom-left-radius: var(--r-card); border-bottom-right-radius: var(--r-card);">
+          <button id="render-master-btn" class="btn btn-primary" style="width: 100%; min-height: 40px; font-size: 13px;" onclick="startMasterSynthesis()">
             导出成片 (渲染视频 + AI配音 + 同步字幕)
           </button>
         </div>
@@ -735,7 +767,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             <a id="btn-dl-video" href="#" download class="btn btn-sm btn-primary">下载成片 (MP4)</a>
           </div>
         </div>
-        <video id="final-playback-monitor" controls style="width: 100%; max-height: 340px; background: #000; border-radius: 8px; outline: none;"></video>
+        <video id="final-playback-monitor" controls style="width: 100%; max-height: 340px; background: #000; border-radius: var(--r-control); outline: none;"></video>
 
         <!-- V3.2 Export Sync Self-Check Report & Verification Grid -->
         <div id="sync-check-report" style="display: none; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-subtle);">
@@ -746,7 +778,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <div id="sync-check-warnings" style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;"></div>
           <div id="sync-check-grid-wrap" style="display: none;">
             <a id="sync-check-grid-link" href="#" target="_blank" title="点击新窗口查看大图核验每一帧字幕">
-              <img id="sync-check-grid-img" src="" alt="分镜卡点自检九宫格" style="width: 100%; border-radius: 8px; border: 1px solid var(--border-default); cursor: zoom-in;">
+              <img id="sync-check-grid-img" src="" alt="分镜卡点自检九宫格" style="width: 100%; border-radius: var(--r-control); border: 1px solid var(--border-default); cursor: zoom-in;">
             </a>
           </div>
         </div>
@@ -756,8 +788,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
   </main>
 
   <!-- LLM & Prompt Control Modal -->
-  <div id="llm-modal" style="position: fixed; inset: 0; background: rgba(0,0,0,0.72); backdrop-filter: blur(5px); display: none; z-index: 999; align-items: center; justify-content: center; padding: 20px;">
-    <div class="card" style="width: 660px; max-width: 100%; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 50px rgba(0,0,0,0.65); border: 1px solid var(--border-focus);">
+  <div id="llm-modal" style="position: fixed; inset: 0; background: var(--backdrop-modal); backdrop-filter: blur(5px); display: none; z-index: 999; align-items: center; justify-content: center; padding: 20px;">
+    <div class="card" style="width: 660px; max-width: 100%; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 50px rgba(0,0,0,0.35); border: 1px solid var(--border-default);">
       
       <!-- Modal Header -->
       <div class="card-header" style="padding: 12px 18px;">
@@ -772,7 +804,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       <div style="padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;">
         
         <!-- Section 1: Provider & Credentials -->
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px 14px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
           <div style="font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;">
             <span>1. 模型服务商与 API Key</span>
             <span class="mono" style="font-size: 10px; color: var(--text-muted);">兼容标准 OpenAI 协议</span>
@@ -781,7 +813,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px;">
             <div>
               <label style="display: block; font-size: 11px; color: var(--text-secondary); margin-bottom: 4px;">服务商预设：</label>
-              <select id="llm-provider-select" onchange="handleProviderChange(this.value)" style="width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none; cursor: pointer;">
+              <select id="llm-provider-select" onchange="handleProviderChange(this.value)" style="width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); min-height: 32px; padding: 0 10px; font-size: 12px; outline: none; cursor: pointer;">
                 <option value="deepseek">DeepSeek (推荐 · 快速高质)</option>
                 <option value="openai">OpenAI (GPT-4o / GPT-4o-mini)</option>
                 <option value="zhipu">智谱 AI (GLM-4 / GLM-5)</option>
@@ -793,19 +825,19 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             </div>
             <div>
               <label style="display: block; font-size: 11px; color: var(--text-secondary); margin-bottom: 4px;">模型名称 (Model)：</label>
-              <input type="text" id="llm-model-input" placeholder="例如: glm-5.3-flash" style="width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;">
+              <input type="text" id="llm-model-input" placeholder="例如: glm-5.3-flash" style="width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); min-height: 32px; padding: 0 10px; font-size: 12px; outline: none;">
             </div>
           </div>
 
           <div style="margin-bottom: 10px;">
             <label style="display: block; font-size: 11px; color: var(--text-secondary); margin-bottom: 4px;">接口地址 (Base URL)：</label>
-            <input type="text" id="llm-url-input" placeholder="https://api.deepseek.com/v1" style="width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;">
+            <input type="text" id="llm-url-input" placeholder="https://api.deepseek.com/v1" style="width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); min-height: 32px; padding: 0 10px; font-size: 12px; outline: none;">
           </div>
 
           <div style="margin-bottom: 10px;">
             <label style="display: block; font-size: 11px; color: var(--text-secondary); margin-bottom: 4px;">API 密钥 (API Key)：</label>
             <div style="display: flex; gap: 8px;">
-              <input type="password" id="llm-key-input" placeholder="sk-..." style="flex: 1; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none; font-family: var(--font-mono);">
+              <input type="password" id="llm-key-input" placeholder="sk-..." style="flex: 1; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); min-height: 32px; padding: 0 10px; font-size: 12px; outline: none; font-family: var(--font-mono);">
               <button class="btn btn-sm" type="button" onclick="toggleKeyVisibility()" style="padding: 0 10px;" title="显示/隐藏密钥">
                 <svg class="icon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
               </button>
@@ -821,15 +853,15 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
 
         <!-- Section 2: System Role & Master Prompt -->
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px 14px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
           <div style="font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 6px;">
             2. 系统人设与主提示词 (System Directive)
           </div>
-          <textarea id="llm-sys-prompt" style="width: 100%; min-height: 60px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 8px 10px; font-size: 12px; line-height: 1.5; outline: none; resize: vertical;"></textarea>
+          <textarea id="llm-sys-prompt" style="width: 100%; min-height: 68px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 10px 12px; font-size: 12px; line-height: 1.5; outline: none; resize: vertical;"></textarea>
         </div>
 
         <!-- Section 3: Style Directives & Constraints -->
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px 14px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
             <span style="font-weight: 600; font-size: 12px; color: var(--text-primary);">3. 文案风格与润色限制控制 (Style & Constraints)</span>
             <span style="font-size: 10px; color: var(--text-muted);">点击快捷注入规则</span>
@@ -845,7 +877,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             <button class="btn btn-sm" type="button" onclick="appendStyleTag('去掉机械生硬的播音腔与公文腔调')" style="font-size: 10px; padding: 2px 8px;">去播音腔</button>
           </div>
 
-          <textarea id="llm-style-prompt" style="width: 100%; min-height: 80px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 8px 10px; font-size: 12px; line-height: 1.5; outline: none; resize: vertical;"></textarea>
+          <textarea id="llm-style-prompt" style="width: 100%; min-height: 88px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 10px 12px; font-size: 12px; line-height: 1.5; outline: none; resize: vertical;"></textarea>
         </div>
 
       </div>
@@ -860,8 +892,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
   </div>
 
   <!-- V3.2 Fullscreen Privacy Blur Picker Modal -->
-  <div id="blur-picker-modal" style="position: fixed; inset: 0; background: rgba(5,8,15,0.86); backdrop-filter: blur(6px); display: none; z-index: 1050; align-items: center; justify-content: center; padding: 18px;">
-    <div class="card" style="width: 92vw; max-width: 1280px; height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 20px 60px rgba(0,0,0,0.75); border: 1px solid var(--border-focus);">
+  <div id="blur-picker-modal" style="position: fixed; inset: 0; background: var(--backdrop-picker); backdrop-filter: blur(6px); display: none; z-index: 1050; align-items: center; justify-content: center; padding: 20px;">
+    <div class="card" style="width: 92vw; max-width: 1280px; height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 20px 60px rgba(0,0,0,0.45); border: 1px solid var(--border-default);">
       <div class="card-header" style="padding: 10px 16px;">
         <div style="display: flex; align-items: center; gap: 10px;">
           <span style="font-weight: 700; font-size: 13px; color: var(--text-primary);">🛡️ 高清大图隐私打码框选器</span>
@@ -879,7 +911,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             <!-- Existing blur zones preview on current frame -->
             <div id="blur-modal-existing-layer" style="position: absolute; inset: 0; pointer-events: none;"></div>
             <!-- Active selection box: pure borderless frosted-glass Gaussian blur preview -->
-            <div id="blur-modal-active-box" style="display: none; position: absolute; border: none; border-radius: 4px; background: rgba(255, 255, 255, 0.04); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); box-shadow: 0 0 12px rgba(0, 0, 0, 0.14); pointer-events: none;"></div>
+            <div id="blur-modal-active-box" style="display: none; position: absolute; border: none; border-radius: var(--r-tag); background: rgba(255, 255, 255, 0.04); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); box-shadow: 0 0 12px rgba(0, 0, 0, 0.14); pointer-events: none;"></div>
           </div>
         </div>
       </div>
@@ -894,10 +926,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
           <div class="mono" style="display: flex; align-items: center; gap: 8px; font-size: 11px; flex-wrap: wrap;">
             <span>生效区间：</span>
-            <input type="number" id="blur-modal-start" step="0.1" value="0" style="width: 64px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 5px; padding: 3px 6px; font-size: 11px;">
-            <button class="btn btn-sm" onclick="setBlurModalBound('start')" style="font-size: 10px; padding: 2px 6px;">设为当前秒</button>
+            <input type="number" id="blur-modal-start" step="0.1" value="0" style="width: 68px; min-height: 28px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 8px; font-size: 11px;">
+            <button class="btn btn-sm" onclick="setBlurModalBound('start')" style="font-size: 10.5px;">设为当前秒</button>
             <span>至</span>
-            <input type="number" id="blur-modal-end" step="0.1" value="10" style="width: 64px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 5px; padding: 3px 6px; font-size: 11px;">
+            <input type="number" id="blur-modal-end" step="0.1" value="10" style="width: 68px; min-height: 28px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 8px; font-size: 11px;">
             <button class="btn btn-sm" onclick="setBlurModalBound('end')" style="font-size: 10px; padding: 2px 6px;">设为当前秒</button>
             <span id="blur-modal-rect-info" style="color: var(--text-muted); margin-left: 6px;">尚未框选区域（请在上方大图中拖拽画框）</span>
           </div>
@@ -911,8 +943,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
   </div>
 
   <!-- V3.5 Pronunciation / Polyphone Dictionary Modal -->
-  <div id="pron-modal" style="position: fixed; inset: 0; background: rgba(0,0,0,0.72); backdrop-filter: blur(5px); display: none; z-index: 1020; align-items: center; justify-content: center; padding: 20px;">
-    <div class="card" style="width: 680px; max-width: 100%; max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 50px rgba(0,0,0,0.65); border: 1px solid var(--border-focus);">
+  <div id="pron-modal" style="position: fixed; inset: 0; background: var(--backdrop-modal); backdrop-filter: blur(5px); display: none; z-index: 1020; align-items: center; justify-content: center; padding: 20px;">
+    <div class="card" style="width: 680px; max-width: 100%; max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 50px rgba(0,0,0,0.35); border: 1px solid var(--border-default);">
       <div class="card-header" style="padding: 12px 18px;">
         <div style="display: flex; align-items: center; gap: 8px;">
           <span style="font-weight: 700; font-size: 13px; color: var(--text-primary);">🗣️ 多音字发音纠偏引擎 (V3.5)</span>
@@ -921,25 +953,25 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         <button class="btn btn-sm" onclick="closePronunciationModal()" style="padding: 2px 8px; font-size: 12px;">✕</button>
       </div>
       <div style="padding: 14px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;">
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; font-size: 11px; color: var(--text-secondary); line-height: 1.6;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px; font-size: 11px; color: var(--text-secondary); line-height: 1.6;">
           <b>原理说明：</b>仅矫正配音发声，<b>画面字幕 100% 保持您的原始正确汉字</b>。已内置解决 <code>弹窗(tán)</code>、<code>大都是/都是(dōu)</code>、<code>微调/调优(tiáo)</code>、<code>时长/很长(cháng)</code>、<code>重跑/重做/重置(chóng)</code>、<code>一行/多行(háng)</code>、<code>切换/切回(qiē)</code> 等 130+ 软件讲解高频多音词。
         </div>
 
         <!-- Custom Rules Editor -->
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px 14px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
           <div style="font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;">
             自定义发音纠偏（支持写「带调拼音」如 <code>tan2 chuang1</code> 或「同音字」如 <code>谈窗</code>）
           </div>
           <div style="display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
-            <input type="text" id="pron-input-word" placeholder="易错原词，如：重压" style="flex: 1; min-width: 120px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;">
-            <input type="text" id="pron-input-reading" placeholder="目标读音，如：chong2 ya1 或 虫压" style="flex: 1.4; min-width: 180px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;">
+            <input type="text" id="pron-input-word" placeholder="易错原词，如：重压" style="flex: 1; min-width: 120px; min-height: 32px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
+            <input type="text" id="pron-input-reading" placeholder="目标读音，如：chong2 ya1 或 虫压" style="flex: 1.4; min-width: 180px; min-height: 32px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
             <button class="btn btn-primary btn-sm" onclick="addCustomPronRule()" style="padding: 6px 14px;">+ 添加规则</button>
           </div>
           <div id="pron-custom-list" style="display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;"></div>
         </div>
 
         <!-- Builtin Preview -->
-        <details style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 14px;">
+        <details style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
           <summary style="cursor: pointer; font-weight: 600; font-size: 12px; color: var(--text-primary); user-select: none;">
             查看内置软件教程多音字词库（已自动拦截 rjieba 错切词）
           </summary>
@@ -1084,7 +1116,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           cBox.innerHTML = `<div style="font-size: 11px; color: var(--text-muted); padding: 6px 2px;">暂无自定义词条。如遇到项目专有词念错，可在上方快速添加。</div>`;
         } else {
           cBox.innerHTML = customPronRules.map((r, i) => `
-            <div class="mono" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;background:var(--bg-well);border:1px solid var(--border-subtle);border-radius:6px;font-size:11px;">
+            <div class="mono" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--bg-well);border:1px solid var(--border-subtle);border-radius:var(--r-control);font-size:11px;">
               <div><b style="color:var(--text-primary);">${escapeHtml(r.word)}</b> <span style="color:var(--text-muted);">→</span> <span style="color:var(--color-accent-text);">${escapeHtml(r.reading)}</span></div>
               <button class="btn btn-sm" onclick="removeCustomPronRule(${i})" style="padding:1px 6px;font-size:10px;color:var(--color-danger);">删除</button>
             </div>
@@ -1093,7 +1125,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       }
       if (bBox) {
         bBox.innerHTML = builtinPronList.map(it =>
-          `<span style="font-size:10px;padding:2px 7px;border-radius:4px;background:var(--bg-well);border:1px solid var(--border-subtle);color:var(--text-secondary);">${escapeHtml(it.word)} <b style="color:var(--color-accent-text);">${escapeHtml(it.pinyin)}</b></span>`
+          `<span style="font-size:10px;padding:2px 7px;border-radius:var(--r-tag);background:var(--bg-well);border:1px solid var(--border-subtle);color:var(--text-secondary);">${escapeHtml(it.word)} <b style="color:var(--color-accent-text);">${escapeHtml(it.pinyin)}</b></span>`
         ).join('');
       }
       updatePronPill();
@@ -1171,7 +1203,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         const labelFirst = String(p.label || '').split(' ')[0];
         return `
           <div class="phase-storyboard-block mono" data-index="${p.index}"
-               style="flex: ${dur}; min-width: 48px; background: ${bg}; border: 1px solid ${border}; border-radius: 4px; padding: 2px 4px; font-size: 9.5px; display: flex; flex-direction: column; justify-content: center; align-items: center; cursor: pointer; transition: transform 120ms ease, box-shadow 120ms ease; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;"
+               style="flex: ${dur}; min-width: 48px; background: ${bg}; border: 1px solid ${border}; border-radius: var(--r-tag); padding: 3px 6px; font-size: 9.5px; display: flex; flex-direction: column; justify-content: center; align-items: center; cursor: pointer; transition: transform 120ms ease, box-shadow 120ms ease; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;"
                onclick="seekToPhase(${p.index}, ${p.start})" title="分镜 P${p.index} [${p.start}s~${p.end}s] ${p.label || ''}
 ${p.hint || ''}
 预算 ${p.char_budget || '--'} 字 (点击跳转)">
@@ -1432,8 +1464,8 @@ ${p.hint || ''}
         .map((b, i) => ({ ...b, idx: i + 1 }))
         .filter(b => cur >= b.start && cur <= b.end)
         .map(b => `
-          <div style="position:absolute;left:${b.x*100}%;top:${b.y*100}%;width:${b.w*100}%;height:${b.h*100}%;border:none;border-radius:4px;background:rgba(255,255,255,0.03);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 10px rgba(0,0,0,0.12);">
-            <span class="mono" style="position:absolute;top:-16px;left:0;background:rgba(15,23,42,0.75);color:#fff;font-size:9px;padding:1px 4px;border-radius:3px;">#${b.idx} (${b.start}~${b.end}s)</span>
+          <div style="position:absolute;left:${b.x*100}%;top:${b.y*100}%;width:${b.w*100}%;height:${b.h*100}%;border:none;border-radius:var(--r-tag);background:rgba(255,255,255,0.03);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 10px rgba(0,0,0,0.12);">
+            <span class="mono" style="position:absolute;top:-16px;left:0;background:rgba(15,23,42,0.75);color:#fff;font-size:9px;padding:1px 4px;border-radius:var(--r-tag);">#${b.idx} (${b.start}~${b.end}s)</span>
           </div>
         `).join('');
     }
@@ -1481,10 +1513,10 @@ ${p.hint || ''}
         return;
       }
       box.innerHTML = privacyBlurs.map((b, i) => `
-        <div class="mono" style="display: flex; align-items: center; gap: 6px; font-size: 10px; background: var(--bg-well); padding: 4px 8px; border-radius: 5px; border: 1px solid var(--border-subtle); flex-wrap: wrap;">
+        <div class="mono" style="display: flex; align-items: center; gap: 6px; font-size: 10.5px; background: var(--bg-well); padding: 6px 10px; border-radius: var(--r-control); border: 1px solid var(--border-subtle); flex-wrap: wrap;">
           <span style="color: var(--color-warning); font-weight: 700;">#${i+1}</span>
-          <span>起</span><input type="number" step="0.5" value="${b.start}" onchange="updateBlurRule(${i},'start',this.value)" style="width:46px;background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary);border-radius:3px;padding:1px 3px;font-size:10px;">
-          <span>止</span><input type="number" step="0.5" value="${b.end}" onchange="updateBlurRule(${i},'end',this.value)" style="width:46px;background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary);border-radius:3px;padding:1px 3px;font-size:10px;">
+          <span>起</span><input type="number" step="0.5" value="${b.start}" onchange="updateBlurRule(${i},'start',this.value)" style="width:52px;min-height:24px;background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary);border-radius:var(--r-tag);padding:0 4px;font-size:10.5px;">
+          <span>止</span><input type="number" step="0.5" value="${b.end}" onchange="updateBlurRule(${i},'end',this.value)" style="width:52px;min-height:24px;background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary);border-radius:var(--r-tag);padding:0 4px;font-size:10.5px;">
           <span style="color:var(--text-muted);">区域(${Math.round(b.x*100)}%,${Math.round(b.y*100)}% · ${Math.round(b.w*100)}×${Math.round(b.h*100)}%)</span>
           <button class="btn btn-sm" onclick="removeBlurRule(${i})" style="margin-left:auto;padding:1px 5px;font-size:10px;color:var(--color-danger);">删</button>
         </div>
@@ -1522,7 +1554,7 @@ ${p.hint || ''}
           const col = m.warn ? 'var(--color-warning)' : 'var(--text-secondary)';
           const bg = m.warn ? 'var(--color-warning-subtle)' : 'var(--bg-well)';
           const tip = m.warn ? `偏长(${m.speed}x)` : (m.waited_sec > 0.2 ? `等画面+${m.waited_sec}s` : '1.0x');
-          return `<span class="mono" style="font-size:10px;padding:2px 6px;border-radius:4px;background:${bg};color:${col};border:1px solid var(--border-subtle);" title="${m.sample_text || ''}">P${m.phase} ${m.actual_start}s · ${tip}</span>`;
+          return `<span class="mono" style="font-size:10px;padding:2px 6px;border-radius:var(--r-tag);background:${bg};color:${col};border:1px solid var(--border-subtle);" title="${m.sample_text || ''}">P${m.phase} ${m.actual_start}s · ${tip}</span>`;
         }).join('');
       }
       if (gridWrap && gridImg && gridLink) {
@@ -1719,8 +1751,8 @@ ${p.hint || ''}
       rack.innerHTML = voicesList.map(v => {
         const safeId = escapeHtml(v.id);
         const badgeHtml = v.type === 'custom'
-          ? '<span class="tag mono" style="font-size: 9px; padding: 1px 4px; background: var(--color-accent); color: white; border-radius: 4px;">私有克隆</span>'
-          : (v.lang === 'en' ? '<span class="tag mono tag-active" style="font-size: 9px; padding: 1px 4px;">EN</span>' : '');
+          ? '<span class="tag mono" style="font-size: 9.5px; padding: 2px 6px; background: var(--color-accent); color: var(--color-accent-on); border-color: var(--color-accent); border-radius: var(--r-tag); font-weight: 600;">私有克隆</span>'
+          : (v.lang === 'en' ? '<span class="tag mono tag-active" style="font-size: 9.5px; padding: 2px 6px;">EN</span>' : '');
         return `
         <div class="voice-card ${v.id === activeVoice ? 'active' : ''}"
              onclick="selectVoice('${safeId}')" data-voice="${safeId}">
@@ -1847,7 +1879,7 @@ ${p.hint || ''}
             : '<span class="tag" style="font-size: 9px; padding: 1px 5px; flex-shrink: 0;">原始底稿</span>');
       const timeStr = item.createdAt ? `${escapeHtml(item.createdAt)} · ` : '';
       return `
-        <div class="card media-lib-card" data-idx="${idx}" style="padding: 8px 10px; margin-bottom: 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; border: 1px solid ${isAct ? 'var(--color-accent)' : 'var(--border-subtle)'}; background: ${isAct ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)'}; transition: transform 120ms ease-out;"
+        <div class="media-lib-card" data-idx="${idx}" style="padding: 10px 12px; margin-bottom: 8px; border-radius: var(--r-control); cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px; border: 1px solid ${isAct ? 'var(--color-accent)' : 'var(--border-subtle)'}; background: ${isAct ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)'}; transition: transform 120ms ease-out, border-color 120ms ease-out;"
              onclick="selectVideoByIdx(${idx})">
           <div style="overflow: hidden; flex: 1; min-width: 0;">
             <div style="display: flex; align-items: center; gap: 6px;">
@@ -2077,7 +2109,7 @@ ${p.hint || ''}
             
             const marker = document.createElement('div');
             marker.className = 'beat-marker beat-zoom';
-            marker.style.cssText = `position: absolute; left: ${leftPct}%; width: ${widthPct}%; top: 4px; bottom: 4px; background: var(--color-accent-subtle); border: 1px solid var(--color-accent); border-radius: 3px; cursor: pointer; z-index: 4;`;
+            marker.style.cssText = `position: absolute; left: ${leftPct}%; width: ${widthPct}%; top: 4px; bottom: 4px; background: var(--color-accent-subtle); border: 1px solid var(--color-accent); border-radius: var(--r-tag); cursor: pointer; z-index: 4;`;
             marker.title = `镜头特写: ${b.start}s ~ ${endSec}s (点击跳转)`;
             marker.onclick = (e) => {
               e.stopPropagation();
@@ -2087,7 +2119,7 @@ ${p.hint || ''}
           } else {
             const marker = document.createElement('div');
             marker.className = 'beat-marker beat-click';
-            marker.style.cssText = `position: absolute; left: ${leftPct}%; width: 4px; top: 3px; bottom: 3px; background: var(--color-warning); border-radius: 2px; cursor: pointer; z-index: 5; transform: translateX(-50%); box-shadow: 0 0 4px rgba(251,191,36,0.6);`;
+            marker.style.cssText = `position: absolute; left: ${leftPct}%; width: 4px; top: 3px; bottom: 3px; background: var(--color-warning); border-radius: var(--r-tag); cursor: pointer; z-index: 5; transform: translateX(-50%); box-shadow: 0 0 4px rgba(251,191,36,0.6);`;
             marker.title = `鼠标交互: ${b.start}s (点击跳转)`;
             marker.onclick = (e) => {
               e.stopPropagation();
@@ -2110,7 +2142,7 @@ ${p.hint || ''}
         if (chips) {
           if (beats.length > 0) {
             chips.innerHTML = beats.map((b, i) => `
-              <button class="btn btn-sm mono" style="padding: 2px 7px; font-size: 10px; border-radius: 12px; white-space: nowrap; background: var(--bg-surface-raised); border-color: var(--border-subtle);"
+              <button class="btn btn-sm mono" style="min-height: 26px; padding: 0 8px; font-size: 10.5px; border-radius: var(--r-tag); white-space: nowrap; background: var(--bg-surface-raised); border-color: var(--border-subtle);"
                       onclick="seekTo(${b.start})" title="${b.type === 'zoom' ? `特写镜头 (${b.start}s~${b.end||''}s)` : `鼠标点击 (${b.start}s)`}">
                 ${b.start}s ${b.type === 'zoom' ? '特写' : '点击'}
               </button>
@@ -2212,20 +2244,20 @@ ${p.hint || ''}
         }
 
         return `
-          <div class="storyboard-phase-card card mono" data-index="${p.index}"
-               style="padding: 6px 8px; border: 1px solid ${borderColor}; background: ${bg}; cursor: pointer; border-radius: 6px; transition: transform 120ms ease;"
+          <div class="storyboard-phase-card mono" data-index="${p.index}"
+               style="padding: 8px 10px; border: 1px solid ${borderColor}; background: ${bg}; cursor: pointer; border-radius: var(--r-control); display: flex; flex-direction: column; gap: 4px; min-width: 0; transition: transform 120ms ease, border-color 120ms ease;"
                onclick="seekToPhase(${p.index}, ${p.start})"
                title="分镜 P${p.index} [${p.start}s~${p.end}s]
 ${p.hint}
 台词: ${paraText || '(尚未生成)'}
 点击视频跳转至该分镜">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px;">
-              <span style="font-weight: 700; font-size: 10px; color: var(--text-primary); border-bottom: 1px dashed var(--border-default);"
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; min-width: 0;">
+              <span style="font-weight: 700; font-size: 10.5px; color: var(--text-primary); border-bottom: 1px dashed var(--border-default); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
                     title="点击微调该分镜开口秒数（合成时将严格硬锚定至该时间点）"
                     onclick="event.stopPropagation(); editPhaseStartTime(${idx})">P${p.index} · ${p.start}s ✎</span>
-              <span class="${statusClass}" style="font-size: 9px; padding: 1px 4px;">${statusText}</span>
+              <span class="${statusClass}" style="font-size: 9.5px; padding: 2px 5px; white-space: nowrap; flex-shrink: 0;">${statusText}</span>
             </div>
-            <div style="font-size: 9.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+            <div style="font-size: 10px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
               ${p.label}
             </div>
           </div>
@@ -2333,7 +2365,7 @@ ${p.hint}
         statusBadge.style.background = "var(--color-success-subtle)";
         statusBadge.style.color = "var(--color-success)";
       } else if (delta > 4.0) {
-        deltaEl.innerHTML = `时间偏差: +${delta.toFixed(1)}s (偏长) <button class="btn btn-sm" type="button" onclick="triggerSmartTrim()" style="padding: 1px 8px; font-size: 10px; margin-left: 6px; background: var(--color-danger); color: #fff; border: none; border-radius: 4px; cursor: pointer;">一键裁剪</button>`;
+        deltaEl.innerHTML = `时间偏差: +${delta.toFixed(1)}s (偏长) <button class="btn btn-sm" type="button" onclick="triggerSmartTrim()" style="min-height: 24px; padding: 0 8px; font-size: 10.5px; margin-left: 6px; background: var(--color-danger); color: #fff; border: none; border-radius: var(--r-control); cursor: pointer;">一键裁剪</button>`;
         deltaEl.style.color = "var(--color-danger)";
         statusBadge.className = "tag";
         statusBadge.innerHTML = `超时 ${Math.round(delta)}s`;
