@@ -16,16 +16,24 @@
 	flex-shrink: 0;
 	display: flex;
 	align-items: center;
-	gap: 12px;
+	gap: 10px;
 	padding-left: calc(18px + var(--titlebar-inset-left, 0px));
 	padding-right: calc(
 		18px + 100vw - env(titlebar-area-width, 100vw) - env(titlebar-area-x, 0px)
 	);
-	background: var(--surface);
+	background: var(--bg);
 	border-bottom: 1px solid var(--border);
 	-webkit-app-region: drag;
 	app-region: drag;
 	user-select: none;
+}
+
+.logoMark {
+	width: 24px;
+	height: 24px;
+	border-radius: 6px;
+	object-fit: contain;
+	flex-shrink: 0;
 }
 
 .backBtn {
@@ -36,7 +44,7 @@
 	padding: 0 12px;
 	border-radius: 7px;
 	border: 1px solid var(--border);
-	background: var(--bg);
+	background: var(--surface);
 	color: var(--fg);
 	font: 500 12.5px var(--font-body);
 	cursor: pointer;
@@ -56,8 +64,8 @@
 }
 
 .brandText {
-	font: 600 13px var(--font-body);
-	color: var(--fg-2);
+	font: 600 13.5px var(--font-body);
+	color: var(--fg);
 	white-space: nowrap;
 }
 

@@ -1,5 +1,6 @@
 import { ArrowLeft, Loader2, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import logoMark from "@/assets/openscreen-mark.png";
 import { useTheme } from "@/hooks/useTheme";
 import styles from "./StudioOverlay.module.css";
 
@@ -131,12 +132,13 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			aria-label="OpenScreen Studio AI 配音与字幕"
 		>
 			<div className={styles.titlebar}>
+				<img src={logoMark} alt="" aria-hidden className={styles.logoMark} />
+				<span className={styles.brandText}>OpenScreen Studio</span>
+				<span className={styles.sep} aria-hidden />
 				<button type="button" className={styles.backBtn} onClick={onClose}>
 					<ArrowLeft size={14} />
 					<span>返回编辑器</span>
 				</button>
-				<span className={styles.sep} aria-hidden />
-				<span className={styles.brandText}>AI 配音与字幕工作台</span>
 			</div>
 			{loading && !initialSrc ? (
 				<div className={styles.stateScreen}>

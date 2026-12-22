@@ -194,7 +194,7 @@ def get_all_voices():
 VOICES = get_all_voices()
 
 HTML_WORKBENCH = r"""<!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -472,7 +472,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <svg class="icon" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
           <span>返回编辑器</span>
         </button>
-        <span style="font-weight: 700; font-size: 13px; letter-spacing: 0.5px; color: var(--text-primary);">OPENSCREEN STUDIO</span>
+        <span id="studio-brand-text" style="font-weight: 700; font-size: 13px; letter-spacing: 0.5px; color: var(--text-primary);">OPENSCREEN STUDIO</span>
         <span class="tag mono tag-active" style="font-size: 10px;" id="studio-ver-tag">V4.0</span>
         <select id="history-project-select" onchange="loadHistoryProject(this.value)" title="一键回载历史项目快照（还原视频、文案、分镜秒数、打码区间与音色）" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: 6px; padding: 3px 8px; font-size: 11px; max-width: 240px; outline: none; cursor: pointer;">
           <option value="">📂 历史项目回载 (0)</option>
@@ -481,9 +481,9 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       <div style="display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--text-muted);">
         <button class="btn btn-sm" id="theme-toggle-btn" onclick="toggleTheme()" style="gap: 5px;">
           <span id="theme-icon">
-            <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+            <svg class="icon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
           </span>
-          <span id="theme-text">浅色模式</span>
+          <span id="theme-text">深色模式</span>
         </button>
         <span class="mono">Engine: F5-TTS · Edge-TTS · OpenScreen</span>
         <span style="display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--color-success);" title="服务在线"></span>
@@ -1014,6 +1014,9 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       if (IS_EMBEDDED_DESKTOP && !HAS_DESKTOP_BAR) {
         const backBtn = document.getElementById('btn-back-to-editor');
         if (backBtn) backBtn.style.display = 'inline-flex';
+      } else if (HAS_DESKTOP_BAR) {
+        const brandEl = document.getElementById('studio-brand-text');
+        if (brandEl) brandEl.style.display = 'none';
       }
       await loadLlmConfig();
       await loadVoices();
@@ -1571,9 +1574,9 @@ ${p.hint || ''}
 
     function initTheme() {
       const paramTheme = _urlParams.get('theme');
-      let saved = (paramTheme === 'dark' || paramTheme === 'light') ? paramTheme : 'dark';
+      let saved = (paramTheme === 'dark' || paramTheme === 'light') ? paramTheme : 'light';
       if (paramTheme !== 'dark' && paramTheme !== 'light') {
-        try { saved = localStorage.getItem('studio_theme') || 'dark'; } catch (e) {}
+        try { saved = localStorage.getItem('studio_theme') || 'light'; } catch (e) {}
       }
       document.documentElement.setAttribute('data-theme', saved);
       updateThemeBtn(saved);
@@ -1581,7 +1584,7 @@ ${p.hint || ''}
 
     // better-ui: Suppress transitions on theme switch
     function toggleTheme() {
-      const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      const cur = document.documentElement.getAttribute('data-theme') || 'light';
       const next = cur === 'dark' ? 'light' : 'dark';
 
       const style = document.createElement('style');
