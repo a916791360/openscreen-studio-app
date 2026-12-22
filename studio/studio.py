@@ -200,6 +200,208 @@ UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 CUSTOM_VOICE_DIR.mkdir(parents=True, exist_ok=True)
 
+CUSTOM_PREVIEW_LOCK = threading.Lock()
+CUSTOM_PREVIEW_JOBS = {}
+_CUSTOM_PREVIEW_SEQ = 0
+
+def safe_voice_id(raw_id: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "", str(raw_id or "")) or "default"
+
+def get_custom_preview_path(voice_id: str) -> Path:
+    return OUTPUT_DIR / f"preview_{safe_voice_id(voice_id)}.mp3"
+
+def is_preview_file_ready(path: Path) -> bool:
+    try:
+        return bool(path and path.is_file() and path.stat().st_size > 1000)
+    except Exception:
+        return False
+
+def extract_subprocess_error(stderr_text: str, stdout_text: str = "") -> str:
+    for blob in (stderr_text or "", stdout_text or ""):
+        lines = [ln.strip() for ln in blob.splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            if set(ln) <= set("^~- "):
+                continue
+            return ln[:180]
+    return ""
+
+def remove_preview_files(voice_id: str) -> None:
+    safe_vid = safe_voice_id(voice_id)
+    if not safe_vid:
+        return
+    p_mp3 = OUTPUT_DIR / f"preview_{safe_vid}.mp3"
+    p_mp3.unlink(missing_ok=True)
+    p_mp3.with_suffix(".srt").unlink(missing_ok=True)
+
+def remove_unshared_ref_audio(ref_name: str, kept_entries: list) -> None:
+    ref_clean = str(ref_name or "").strip()
+    if not ref_clean:
+        return
+    ref_p = (CUSTOM_VOICE_DIR / ref_clean).resolve()
+    try:
+        if ref_p.parent == CUSTOM_VOICE_DIR.resolve() and ref_p.exists():
+            still_used = any(str(cv.get("ref_audio") or "").strip() == ref_clean for cv in kept_entries)
+            if not still_used:
+                ref_p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+def get_custom_voice_render_state(voice_id: str) -> dict:
+    preview_file = get_custom_preview_path(voice_id)
+    with CUSTOM_PREVIEW_LOCK:
+        job = dict(CUSTOM_PREVIEW_JOBS.get(voice_id) or {})
+    if job.get("status") == "rendering":
+        return {"previewReady": False, "previewStatus": "rendering", "previewError": "", "previewUrl": ""}
+    if is_preview_file_ready(preview_file):
+        try:
+            mtime_ms = int(preview_file.stat().st_mtime * 1000)
+        except Exception:
+            mtime_ms = int(time.time() * 1000)
+        return {
+            "previewReady": True,
+            "previewStatus": "ready",
+            "previewError": "",
+            "previewUrl": f"/media?path={urllib.parse.quote(str(preview_file))}&v={mtime_ms}",
+        }
+    if job.get("status") == "error":
+        return {
+            "previewReady": False,
+            "previewStatus": "error",
+            "previewError": str(job.get("error") or "试听样音渲染失败"),
+            "previewUrl": "",
+        }
+    return {"previewReady": False, "previewStatus": "pending", "previewError": "", "previewUrl": ""}
+
+def cancel_custom_voice_preview_job(voice_id: str) -> None:
+    with CUSTOM_PREVIEW_LOCK:
+        CUSTOM_PREVIEW_JOBS.pop(voice_id, None)
+
+def render_custom_voice_preview_sync(voice_entry: dict, gen: int = 0) -> tuple:
+    voice_id = str(voice_entry.get("id") or "")
+    safe_vid = safe_voice_id(voice_id)
+    preview_file = get_custom_preview_path(voice_id)
+    ok, err_msg = check_custom_tts_available()
+    if not ok:
+        return False, err_msg, preview_file
+    ref_name = str(voice_entry.get("ref_audio") or "").strip()
+    ref_audio = (CUSTOM_VOICE_DIR / ref_name) if ref_name else None
+    if not ref_audio or not ref_audio.is_file():
+        return False, "参考音频文件缺失，请重新编辑上传参考音频。", preview_file
+
+    custom_runner = BASE_DIR / "custom_voice_tts.py"
+    py_bin = get_custom_tts_python()
+    nonce = f"{gen}_{os.getpid()}_{uuid.uuid4().hex[:4]}"
+    tmp_mp3 = OUTPUT_DIR / f"preview_{safe_vid}_tmp_{nonce}.mp3"
+    tmp_srt = tmp_mp3.with_suffix(".srt")
+    tmp_raw = tmp_mp3.with_suffix(".raw.wav")
+    cmd = [
+        py_bin, str(custom_runner),
+        "--text", f"你好，我是{voice_entry.get('name') or '专属音色'}，很高兴为您带来本期教程解说。",
+        "--output-audio", str(tmp_mp3),
+        "--output-srt", str(tmp_srt),
+        "--ref-audio", str(ref_audio),
+        "--ref-text", str(voice_entry.get("ref_text") or ""),
+    ]
+    try:
+        proc = subprocess.run(cmd, env=get_custom_tts_env(), capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not is_preview_file_ready(tmp_mp3):
+            detail = extract_subprocess_error(proc.stderr, proc.stdout)
+            return False, (f"样音渲染失败：{detail}" if detail else "样音渲染失败，请确认参考音频与参考文本匹配后重试。"), preview_file
+        if gen > 0:
+            with CUSTOM_PREVIEW_LOCK:
+                cur = CUSTOM_PREVIEW_JOBS.get(voice_id)
+                still_current = bool(cur and cur.get("gen") == gen)
+            still_exists = any(str(cv.get("id") or "") == voice_id for cv in read_custom_voices_raw())
+            if not still_current or not still_exists:
+                return False, "任务已取消或被新修改替代", preview_file
+        os.replace(str(tmp_mp3), str(preview_file))
+        if tmp_srt.exists():
+            os.replace(str(tmp_srt), str(preview_file.with_suffix(".srt")))
+        return True, "", preview_file
+    except subprocess.TimeoutExpired:
+        return False, "样音渲染超时（超过 180 秒），请稍后重试。", preview_file
+    except Exception as e:
+        return False, f"样音渲染异常: {str(e)}", preview_file
+    finally:
+        for leftover in (tmp_mp3, tmp_srt, tmp_raw):
+            leftover.unlink(missing_ok=True)
+
+def start_custom_voice_preview_job(voice_entry: dict, force: bool = False) -> dict:
+    global _CUSTOM_PREVIEW_SEQ
+    voice_id = str(voice_entry.get("id") or "")
+    if not voice_id:
+        return {"previewReady": False, "previewStatus": "error", "previewError": "缺少音色 id", "previewUrl": ""}
+    with CUSTOM_PREVIEW_LOCK:
+        cur = CUSTOM_PREVIEW_JOBS.get(voice_id)
+        if cur and cur.get("status") == "rendering" and not force:
+            return {"previewReady": False, "previewStatus": "rendering", "previewError": "", "previewUrl": ""}
+        _CUSTOM_PREVIEW_SEQ += 1
+        gen = int(time.time() * 1000) * 1000 + _CUSTOM_PREVIEW_SEQ
+        CUSTOM_PREVIEW_JOBS[voice_id] = {
+            "status": "rendering",
+            "error": "",
+            "gen": gen,
+            "startedAt": time.time(),
+            "updatedAt": time.time(),
+        }
+
+    entry_snapshot = dict(voice_entry)
+
+    def _worker():
+        ok, err_msg, _ = render_custom_voice_preview_sync(entry_snapshot, gen=gen)
+        with CUSTOM_PREVIEW_LOCK:
+            cur_job = CUSTOM_PREVIEW_JOBS.get(voice_id)
+            if not cur_job or cur_job.get("gen") != gen:
+                return
+            if ok:
+                CUSTOM_PREVIEW_JOBS.pop(voice_id, None)
+            else:
+                cur_job["status"] = "error"
+                cur_job["error"] = err_msg or "试听样音渲染失败"
+                cur_job["updatedAt"] = time.time()
+
+    threading.Thread(target=_worker, name=f"preview-{safe_voice_id(voice_id)}", daemon=True).start()
+    return {"previewReady": False, "previewStatus": "rendering", "previewError": "", "previewUrl": ""}
+
+def transcode_custom_ref_audio(voice_id: str, filename: str, audio_b64: str, out_name: str) -> tuple:
+    if "," in audio_b64 and audio_b64.startswith("data:"):
+        audio_b64 = audio_b64.split(",", 1)[1]
+    raw_bytes = base64.b64decode(audio_b64)
+    if len(raw_bytes) > 20 * 1024 * 1024:
+        raise ValueError("参考音频不能超过 20 MB")
+    ext = Path(filename or "sample.wav").suffix.lower()
+    if ext not in (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".webm", ".aac"):
+        raise ValueError("仅支持 wav / mp3 / m4a / flac / ogg / webm / aac 格式")
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("未检测到 FFmpeg，无法转码参考音频")
+
+    safe_vid = safe_voice_id(voice_id)
+    tmp_in = UPLOADS_DIR / f"{safe_vid}_{uuid.uuid4().hex[:6]}{ext}"
+    out_wav = CUSTOM_VOICE_DIR / out_name
+    tmp_out = CUSTOM_VOICE_DIR / f".{safe_vid}_{uuid.uuid4().hex[:6]}.tmp.wav"
+    tmp_in.write_bytes(raw_bytes)
+    try:
+        conv = subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(tmp_in),
+                "-ac", "1", "-ar", "24000", "-sample_fmt", "s16",
+                str(tmp_out),
+            ],
+            capture_output=True, text=True, timeout=45,
+        )
+        if conv.returncode != 0 or not tmp_out.exists():
+            raise RuntimeError("音频转码失败，请确认文件未损坏")
+        dur = get_video_duration(str(tmp_out))
+        if dur < 1.5:
+            raise ValueError(f"参考音频太短（仅 {dur:.1f}s），请提供 5~15 秒的清晰人声")
+        if dur > 45.0:
+            raise ValueError(f"参考音频太长（{dur:.1f}s），请裁剪到 5~15 秒（最多 45 秒）")
+        os.replace(str(tmp_out), str(out_wav))
+        return out_name, out_wav, dur
+    finally:
+        tmp_in.unlink(missing_ok=True)
+        tmp_out.unlink(missing_ok=True)
+
 # 桌面一体版首次启动：把只读模板示例复制到可写 DATA_DIR/custom_voice
 for _seed_name in ("README.md", "voices.example.json"):
     _src_seed = BASE_DIR / "custom_voice" / _seed_name
@@ -210,19 +412,19 @@ for _seed_name in ("README.md", "voices.example.json"):
         except Exception:
             pass
 
-def get_all_voices():
+def get_all_voices(include_unready: bool = False):
     voices = []
-    # 动态载入 custom_voice/voices.json
-    v_json = CUSTOM_VOICE_DIR / "voices.json"
-    if v_json.exists():
-        try:
-            with open(v_json, "r", encoding="utf-8") as f:
-                c_voices = json.load(f)
-                for cv in c_voices:
-                    cv["type"] = "custom"
-                    voices.append(cv)
-        except Exception:
-            pass
+    # 动态载入 custom_voice/voices.json（仅在样音渲染就绪后上架主列表）
+    for raw_cv in read_custom_voices_raw():
+        cv = dict(raw_cv)
+        cv_id = str(cv.get("id") or "")
+        state = get_custom_voice_render_state(cv_id)
+        if not include_unready and not state["previewReady"]:
+            continue
+        cv["type"] = "custom"
+        cv["previewReady"] = state["previewReady"]
+        cv["previewStatus"] = state["previewStatus"]
+        voices.append(cv)
 
     DEFAULT_VOICES = [
         {"id": "xiaoxiao", "name": "晓晓", "role": "知性亲和女声", "tag": "SaaS / 功能演示", "voice_id": "zh-CN-XiaoxiaoNeural", "lang": "zh"},
@@ -1066,15 +1268,22 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <!-- Existing custom voices -->
           <div style="display: flex; flex-direction: column; gap: 8px;">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-              <span style="font-weight: 600; font-size: 12px; color: var(--text-primary);">已添加的克隆音色</span>
+              <div style="display: flex; flex-direction: column; gap: 2px; min-width: 0;">
+                <span style="font-weight: 600; font-size: 12px; color: var(--text-primary);">已添加的克隆音色</span>
+                <span style="font-size: 11px; color: var(--text-muted);">渲染出可试听的样音后，才会出现在左侧主音色列表供选择。</span>
+              </div>
               <button type="button" class="btn btn-sm" id="vext-open-dir-btn" onclick="openVoiceCustomDir()" style="display: none;">打开素材目录</button>
             </div>
             <div id="vext-custom-list" style="display: flex; flex-direction: column; gap: 8px;"></div>
           </div>
 
-          <!-- Add new custom voice form -->
+          <!-- Add / Edit custom voice form -->
           <div style="background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 16px; display: flex; flex-direction: column; gap: 12px;">
-            <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">新增克隆音色</span>
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+              <span id="vext-form-title" style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">新增克隆音色</span>
+              <span id="vext-edit-badge" class="tag mono tag-active" style="display: none;">编辑中</span>
+            </div>
+            <div id="vext-edit-hint" style="display: none; font-size: 11.5px; color: var(--text-muted); line-height: 1.5;">修改名称、参考文本或替换录音后，保存时会自动重新渲染试听样音；渲染完成前暂不显示在主列表。</div>
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
               <div style="display: flex; flex-direction: column; gap: 4px;">
                 <label for="vext-name-input" style="font-size: 11.5px; color: var(--text-secondary);">音色名称</label>
@@ -1105,7 +1314,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
               <textarea id="vext-reftext-input" placeholder="例如：工程师接单后，移动端会立即收到推送提醒，包括精准的客户地址。" style="width: 100%; min-height: 68px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 10px 12px; font-size: 12px; line-height: 1.5; resize: vertical; outline: none; font-family: var(--font-display);"></textarea>
             </div>
             <div style="display: flex; justify-content: flex-end; gap: 8px;">
-              <button type="button" class="btn btn-primary" id="vext-save-voice-btn" onclick="submitNewCustomVoice()">保存并添加音色</button>
+              <button type="button" class="btn" id="vext-cancel-edit-btn" onclick="cancelEditCustomVoice()" style="display: none;">取消编辑</button>
+              <button type="button" class="btn btn-primary" id="vext-save-voice-btn" onclick="submitCustomVoiceForm()">保存并渲染样音</button>
             </div>
           </div>
         </div>
@@ -1277,6 +1487,28 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     let _voiceExtStatus = null;
     let _voiceAudioPicked = null;
     let _voiceDeleteConfirmId = null;
+    let _voiceEditingId = null;
+    let _voiceEditingOrigRef = '';
+    let _voiceCustomItems = [];
+    let _voicePreviewPollTimer = null;
+    let _voicePrevRenderingIds = new Set();
+    let _modalPreviewVoiceId = null;
+    let _modalPreviewReqId = 0;
+    let _modalPreviewAudio = null;
+
+    const VEXT_DEFAULT_PICK_HINT = '拖拽文件到此处，或点击选择（wav / mp3 / m4a / flac，≤ 20 MB）';
+
+    function updateVoiceExtLauncherLabel() {
+      const openExtBtn = document.getElementById('btn-open-voice-ext');
+      if (!openExtBtn) return;
+      if (_voiceExtStatus && _voiceExtStatus.installing) {
+        openExtBtn.textContent = '管理克隆音色（安装中）';
+      } else if (_voiceCustomItems.some(v => v.previewStatus === 'rendering')) {
+        openExtBtn.textContent = '管理克隆音色（渲染中）';
+      } else {
+        openExtBtn.textContent = '管理克隆音色';
+      }
+    }
 
     function callHostVoiceExt(action, payload) {
       if (!IS_EMBEDDED_DESKTOP || !window.parent || window.parent === window) {
@@ -1380,9 +1612,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         pathEl.title = st.pythonPath || st.managedVenvDir || '';
       }
 
-      const openExtBtn = document.getElementById('btn-open-voice-ext');
       if (st.installing) {
-        if (openExtBtn) openExtBtn.textContent = '管理克隆音色（安装中）';
         if (headBadge) { headBadge.textContent = '安装中'; headBadge.className = 'tag mono tag-active'; }
         if (pill) { pill.textContent = '安装中'; pill.className = 'tag mono tag-active'; }
         if (hint) hint.style.display = 'none';
@@ -1393,7 +1623,6 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (remBtn) remBtn.style.display = 'none';
         setVoiceProgressStep(st.step || 'venv');
       } else if (st.installed) {
-        if (openExtBtn) openExtBtn.textContent = '管理克隆音色';
         const badgeText = st.device ? `已就绪 · ${devLabel}` : '已就绪';
         if (headBadge) { headBadge.textContent = badgeText; headBadge.className = 'tag mono tag-active'; }
         if (pill) { pill.textContent = badgeText; pill.className = 'tag mono tag-active'; }
@@ -1404,7 +1633,6 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (unlinkBtn) unlinkBtn.style.display = st.source === 'linked' ? 'inline-flex' : 'none';
         if (remBtn) remBtn.style.display = st.sizeBytes > 0 ? 'inline-flex' : 'none';
       } else {
-        if (openExtBtn) openExtBtn.textContent = '管理克隆音色';
         if (headBadge) { headBadge.textContent = '未安装'; headBadge.className = 'tag mono'; }
         if (pill) { pill.textContent = '未安装'; pill.className = 'tag mono'; }
         if (hint) hint.style.display = 'flex';
@@ -1414,6 +1642,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (unlinkBtn) unlinkBtn.style.display = 'none';
         if (remBtn) remBtn.style.display = st.sizeBytes > 0 ? 'inline-flex' : 'none';
       }
+      updateVoiceExtLauncherLabel();
     }
 
     function setVoiceProgressStep(step, message) {
@@ -1466,47 +1695,130 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       renderVoiceExtStatus(st);
     }
 
-    async function loadCustomVoicesList() {
+    function stopModalPreview() {
+      _modalPreviewReqId++;
+      if (_modalPreviewAudio) {
+        _modalPreviewAudio.pause();
+        _modalPreviewAudio = null;
+      }
+      _modalPreviewVoiceId = null;
+      renderCustomVoicesRows();
+    }
+
+    function scheduleCustomVoicesPoll() {
+      const hasRendering = _voiceCustomItems.some(v => v.previewStatus === 'rendering');
+      if (hasRendering && !_voicePreviewPollTimer) {
+        _voicePreviewPollTimer = setInterval(() => {
+          loadCustomVoicesList({ silent: true });
+        }, 2000);
+      } else if (!hasRendering && _voicePreviewPollTimer) {
+        clearInterval(_voicePreviewPollTimer);
+        _voicePreviewPollTimer = null;
+      }
+    }
+
+    function renderCustomVoicesRows() {
       const list = document.getElementById('vext-custom-list');
       if (!list) return;
+      if (_voiceCustomItems.length === 0) {
+        list.innerHTML = '<div style="padding: 16px; border: 1px dashed var(--border-default); border-radius: var(--r-control); text-align: center; font-size: 12px; color: var(--text-muted);">还没有添加克隆音色。在下方上传一段 5~15 秒的干净人声即可创建。</div>';
+        return;
+      }
+      list.innerHTML = _voiceCustomItems.map(v => {
+        const safeId = escapeHtml(v.id);
+        const isConfirm = _voiceDeleteConfirmId === v.id;
+        const isEditing = _voiceEditingId === v.id;
+        const isPlaying = _modalPreviewVoiceId === v.id && _modalPreviewAudio && !_modalPreviewAudio.paused;
+        const isLoading = _modalPreviewVoiceId === v.id && !_modalPreviewAudio;
+        const durTxt = v.duration > 0 ? `${v.duration.toFixed(1)}s` : (v.exists ? '有音频' : '缺少音频');
+
+        let statusTag = '';
+        let statusNote = '';
+        let primaryAction = '';
+        if (v.previewStatus === 'ready') {
+          statusTag = '<span class="tag tag-active mono">已就绪 · 可选</span>';
+          primaryAction = `<button type="button" class="btn btn-sm" onclick="previewCustomVoiceInModal('${safeId}')">${isLoading ? '加载中…' : (isPlaying ? '停止' : '试听')}</button>`;
+        } else if (v.previewStatus === 'rendering') {
+          statusTag = '<span class="tag tag-active mono"><svg class="icon spin" viewBox="0 0 24 24" style="width: 11px; height: 11px;"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-dasharray="31.4 31.4"/></svg>渲染样音中</span>';
+          statusNote = '<div style="font-size: 11px; color: var(--text-muted);">正在合成试听样音（首次加载模型约需 20~60 秒），完成后自动出现在主列表；可关闭弹窗后台继续。</div>';
+          primaryAction = '<button type="button" class="btn btn-sm" disabled>渲染中…</button>';
+        } else if (v.previewStatus === 'error') {
+          statusTag = '<span class="tag mono" style="color: var(--color-danger); background: var(--color-danger-subtle); border-color: var(--color-danger);">渲染失败</span>';
+          statusNote = `<div style="font-size: 11px; color: var(--color-danger); line-height: 1.4;">${escapeHtml(v.previewError || '试听样音渲染失败，请重试。')}</div>`;
+          primaryAction = `<button type="button" class="btn btn-sm btn-subtle" onclick="triggerRenderCustomVoice('${safeId}')">重新渲染</button>`;
+        } else {
+          statusTag = '<span class="tag mono" style="color: var(--color-warning); background: var(--color-warning-subtle); border-color: var(--border-subtle);">待渲染</span>';
+          statusNote = '<div style="font-size: 11px; color: var(--text-muted);">尚未渲染试听样音，暂不显示在主列表；请确认克隆引擎已就绪后点击「渲染样音」。</div>';
+          primaryAction = `<button type="button" class="btn btn-sm btn-subtle" onclick="triggerRenderCustomVoice('${safeId}')">渲染样音</button>`;
+        }
+
+        const rowBorder = isEditing ? 'var(--color-accent)' : 'var(--border-subtle)';
+        return `
+          <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; background: var(--bg-well); border: 1px solid ${rowBorder}; border-radius: var(--r-control);">
+            <div style="min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px;">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">${escapeHtml(v.name)}</span>
+                <span class="tag mono">${escapeHtml(durTxt)}</span>
+                ${statusTag}
+                <span style="font-size: 11px; color: var(--text-muted);">${escapeHtml(v.role || '')}</span>
+              </div>
+              <div style="font-size: 11.5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(v.ref_text || '')}">参考文本：${escapeHtml(v.ref_text || '')}</div>
+              ${statusNote}
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+              ${isConfirm
+                ? `<button type="button" class="btn btn-sm" onclick="_voiceDeleteConfirmId=null;renderCustomVoicesRows()">取消</button>
+                   <button type="button" class="btn btn-sm" style="color: var(--color-danger); border-color: var(--color-danger);" onclick="confirmDeleteCustomVoice('${safeId}')">确认删除</button>`
+                : `${primaryAction}
+                   <button type="button" class="btn btn-sm" onclick="startEditCustomVoice('${safeId}')">编辑</button>
+                   <button type="button" class="btn btn-sm" style="color: var(--color-danger);" onclick="_voiceDeleteConfirmId='${safeId}';renderCustomVoicesRows()">删除</button>`}
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    async function loadCustomVoicesList(opts) {
+      const list = document.getElementById('vext-custom-list');
+      const silent = Boolean(opts && opts.silent);
       try {
         const res = await fetch('/api/custom-voices');
+        if (!res.ok) throw new Error('请求失败');
         const data = await res.json();
         const items = Array.isArray(data.voices) ? data.voices : [];
-        if (items.length === 0) {
-          list.innerHTML = '<div style="padding: 16px; border: 1px dashed var(--border-default); border-radius: var(--r-control); text-align: center; font-size: 12px; color: var(--text-muted);">还没有添加克隆音色。在下方上传一段 5~15 秒的干净人声即可创建。</div>';
-          return;
+
+        const prevRendering = _voicePrevRenderingIds;
+        const nextRendering = new Set(items.filter(v => v.previewStatus === 'rendering').map(v => v.id));
+        const finishedReady = items.filter(v => prevRendering.has(v.id) && v.previewStatus === 'ready');
+        const finishedError = items.filter(v => prevRendering.has(v.id) && v.previewStatus === 'error');
+        _voicePrevRenderingIds = nextRendering;
+        _voiceCustomItems = items;
+
+        if (_voiceEditingId && !items.some(v => v.id === _voiceEditingId)) {
+          cancelEditCustomVoice();
         }
-        list.innerHTML = items.map(v => {
-          const isConfirm = _voiceDeleteConfirmId === v.id;
-          const durTxt = v.duration > 0 ? `${v.duration.toFixed(1)}s` : (v.exists ? '已就绪' : '缺少音频');
-          return `
-            <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control);">
-              <div style="min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px;">
-                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                  <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">${escapeHtml(v.name)}</span>
-                  <span class="tag mono">${escapeHtml(durTxt)}</span>
-                  <span style="font-size: 11px; color: var(--text-muted);">${escapeHtml(v.role || '')}</span>
-                </div>
-                <div style="font-size: 11.5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(v.ref_text || '')}">参考文本：${escapeHtml(v.ref_text || '')}</div>
-              </div>
-              <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
-                ${isConfirm
-                  ? `<button type="button" class="btn btn-sm" onclick="_voiceDeleteConfirmId=null;loadCustomVoicesList()">取消</button>
-                     <button type="button" class="btn btn-sm" style="color: var(--color-danger); border-color: var(--color-danger);" onclick="confirmDeleteCustomVoice('${escapeHtml(v.id)}')">确认删除</button>`
-                  : `<button type="button" class="btn btn-sm" onclick="previewCustomVoiceInModal('${escapeHtml(v.id)}')">试听</button>
-                     <button type="button" class="btn btn-sm" style="color: var(--color-danger);" onclick="_voiceDeleteConfirmId='${escapeHtml(v.id)}';loadCustomVoicesList()">删除</button>`}
-              </div>
-            </div>`;
-        }).join('');
+        if (list) renderCustomVoicesRows();
+        updateVoiceExtLauncherLabel();
+        scheduleCustomVoicesPoll();
+
+        if (finishedReady.length > 0) {
+          await loadVoices();
+          const names = finishedReady.map(v => v.name).join('、');
+          showVoiceExtFeedback(`「${names}」样音已渲染完成，现在可以试听并已上架到主音色列表。`, 'success');
+        } else if (finishedError.length > 0) {
+          const firstErr = finishedError[0];
+          showVoiceExtFeedback(`「${firstErr.name}」样音渲染未完成：${firstErr.previewError || '请重试'}`, 'error');
+        }
       } catch (e) {
-        list.innerHTML = '<div style="font-size: 12px; color: var(--color-danger);">加载克隆音色列表失败</div>';
+        if (!silent && list) {
+          list.innerHTML = '<div style="font-size: 12px; color: var(--color-danger);">加载克隆音色列表失败</div>';
+        }
       }
     }
 
     function openVoiceExtModal(defaultTab) {
       document.getElementById('voice-ext-modal').style.display = 'flex';
       _voiceDeleteConfirmId = null;
+      cancelEditCustomVoice();
       setupVoiceAudioDropzone();
       switchVoiceExtTab(defaultTab || 'voices');
       loadCustomVoicesList();
@@ -1514,6 +1826,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     }
 
     function closeVoiceExtModal() {
+      stopModalPreview();
       document.getElementById('voice-ext-modal').style.display = 'none';
     }
 
@@ -1579,55 +1892,170 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       });
     }
 
-    async function submitNewCustomVoice() {
+    function resetCustomVoiceFormFields() {
+      const nameEl = document.getElementById('vext-name-input');
+      const roleEl = document.getElementById('vext-role-input');
+      const refEl = document.getElementById('vext-reftext-input');
+      const fileEl = document.getElementById('vext-audio-file');
+      const infoEl = document.getElementById('vext-audio-picked-info');
+      if (nameEl) nameEl.value = '';
+      if (roleEl) roleEl.value = '';
+      if (refEl) refEl.value = '';
+      if (fileEl) fileEl.value = '';
+      _voiceAudioPicked = null;
+      if (infoEl) {
+        infoEl.textContent = VEXT_DEFAULT_PICK_HINT;
+        infoEl.style.color = 'var(--text-muted)';
+      }
+    }
+
+    function startEditCustomVoice(id) {
+      const v = _voiceCustomItems.find(item => item.id === id);
+      if (!v) return;
+      _voiceEditingId = id;
+      _voiceEditingOrigRef = v.ref_audio || '';
+      _voiceDeleteConfirmId = null;
+      _voiceAudioPicked = null;
+      const fileEl = document.getElementById('vext-audio-file');
+      if (fileEl) fileEl.value = '';
+      document.getElementById('vext-name-input').value = v.name || '';
+      document.getElementById('vext-role-input').value = v.role || '';
+      document.getElementById('vext-reftext-input').value = v.ref_text || '';
+      const infoEl = document.getElementById('vext-audio-picked-info');
+      if (infoEl) {
+        infoEl.textContent = _voiceEditingOrigRef
+          ? `当前使用：${_voiceEditingOrigRef}（留空则保留原录音，也可拖入新文件替换）`
+          : VEXT_DEFAULT_PICK_HINT;
+        infoEl.style.color = 'var(--text-secondary)';
+      }
+      document.getElementById('vext-form-title').textContent = `编辑克隆音色：${v.name}`;
+      document.getElementById('vext-edit-badge').style.display = 'inline-flex';
+      document.getElementById('vext-edit-hint').style.display = 'block';
+      document.getElementById('vext-cancel-edit-btn').style.display = 'inline-flex';
+      document.getElementById('vext-save-voice-btn').textContent = '保存修改';
+      showVoiceExtFeedback('');
+      renderCustomVoicesRows();
+      const nameEl = document.getElementById('vext-name-input');
+      if (nameEl) {
+        nameEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        nameEl.focus();
+      }
+    }
+
+    function cancelEditCustomVoice() {
+      _voiceEditingId = null;
+      _voiceEditingOrigRef = '';
+      resetCustomVoiceFormFields();
+      const titleEl = document.getElementById('vext-form-title');
+      const badgeEl = document.getElementById('vext-edit-badge');
+      const hintEl = document.getElementById('vext-edit-hint');
+      const cancelEl = document.getElementById('vext-cancel-edit-btn');
+      const saveEl = document.getElementById('vext-save-voice-btn');
+      if (titleEl) titleEl.textContent = '新增克隆音色';
+      if (badgeEl) badgeEl.style.display = 'none';
+      if (hintEl) hintEl.style.display = 'none';
+      if (cancelEl) cancelEl.style.display = 'none';
+      if (saveEl) {
+        saveEl.disabled = false;
+        saveEl.textContent = '保存并渲染样音';
+      }
+      if (document.getElementById('vext-custom-list')) {
+        renderCustomVoicesRows();
+      }
+    }
+
+    async function submitCustomVoiceForm() {
       const name = document.getElementById('vext-name-input').value.trim();
       const role = document.getElementById('vext-role-input').value.trim();
       const refText = document.getElementById('vext-reftext-input').value.trim();
+      const isEditing = Boolean(_voiceEditingId);
       if (!name) return showVoiceExtFeedback('请输入音色名称。', 'error');
-      if (!_voiceAudioPicked) return showVoiceExtFeedback('请先选择一个参考音频文件。', 'error');
+      if (!isEditing && !_voiceAudioPicked) return showVoiceExtFeedback('请先选择一个参考音频文件。', 'error');
       if (!refText) return showVoiceExtFeedback('请输入与参考音频内容一致的文字。', 'error');
 
       const btn = document.getElementById('vext-save-voice-btn');
       btn.disabled = true;
-      btn.textContent = '转码保存中…';
+      btn.textContent = _voiceAudioPicked ? '转码保存中…' : '保存修改中…';
       showVoiceExtFeedback('');
       try {
-        const audioBase64 = await fileToBase64(_voiceAudioPicked);
-        const res = await fetch('/api/custom-voices', {
+        const payload = {
+          name,
+          role: role || '专属克隆音色',
+          refText,
+        };
+        if (isEditing) payload.id = _voiceEditingId;
+        if (_voiceAudioPicked) {
+          payload.filename = _voiceAudioPicked.name;
+          payload.audioBase64 = await fileToBase64(_voiceAudioPicked);
+        }
+        const endpoint = isEditing ? '/api/custom-voices/update' : '/api/custom-voices';
+        const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name,
-            role: role || '专属克隆音色',
-            refText,
-            filename: _voiceAudioPicked.name,
-            audioBase64,
-          }),
+          body: JSON.stringify(payload),
         });
         const data = await res.json();
         if (!res.ok || !data.success) {
-          throw new Error(data.error || '添加失败');
+          throw new Error(data.error || (isEditing ? '保存修改失败' : '添加失败'));
         }
-        document.getElementById('vext-name-input').value = '';
-        document.getElementById('vext-role-input').value = '';
-        document.getElementById('vext-reftext-input').value = '';
-        document.getElementById('vext-audio-file').value = '';
-        _voiceAudioPicked = null;
-        document.getElementById('vext-audio-picked-info').textContent = '拖拽文件到此处，或点击选择（wav / mp3 / m4a / flac，≤ 20 MB）';
-        document.getElementById('vext-audio-picked-info').style.color = 'var(--text-muted)';
-        showVoiceExtFeedback(`已添加音色「${name}」，已同步到主界面音色列表。`, 'success');
+        if (isEditing && _modalPreviewVoiceId === _voiceEditingId && data.needsRerender) {
+          stopModalPreview();
+        }
+        cancelEditCustomVoice();
+        if (data.previewStarted) {
+          showVoiceExtFeedback(
+            isEditing
+              ? `已保存「${name}」修改，正在后台重新渲染试听样音；完成后会自动上架到主列表。`
+              : `已保存「${name}」，正在后台渲染试听样音；渲染完成并可试听后会自动出现在主列表。`,
+            'info'
+          );
+        } else if (isEditing && !data.needsRerender) {
+          showVoiceExtFeedback(`已更新「${name}」信息。`, 'success');
+        } else {
+          showVoiceExtFeedback(
+            data.previewMessage || `已保存「${name}」，但当前尚未就绪本地克隆引擎。请前往「扩展引擎」完成配置后再渲染样音。`,
+            'error'
+          );
+        }
         await loadCustomVoicesList();
         await loadVoices();
       } catch (e) {
-        showVoiceExtFeedback(e.message || '添加音色失败', 'error');
+        showVoiceExtFeedback(e.message || (isEditing ? '保存修改失败' : '添加音色失败'), 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = '保存并添加音色';
+        btn.textContent = _voiceEditingId ? '保存修改' : '保存并渲染样音';
+      }
+    }
+
+    async function triggerRenderCustomVoice(id) {
+      if (!_voiceExtStatus || !_voiceExtStatus.installed) {
+        switchVoiceExtTab('engine');
+        showVoiceExtFeedback('请先安装或关联本地克隆引擎，再渲染试听样音。', 'error');
+        return;
+      }
+      showVoiceExtFeedback('');
+      try {
+        const res = await fetch('/api/custom-voices/render-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id, force: true }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || '启动样音渲染失败');
+        }
+        showVoiceExtFeedback('已开始渲染试听样音（首次加载模型约需 20~60 秒），完成后自动出现在主列表。', 'info');
+        await loadCustomVoicesList();
+        await loadVoices();
+      } catch (e) {
+        showVoiceExtFeedback(e.message || '启动样音渲染失败', 'error');
       }
     }
 
     async function confirmDeleteCustomVoice(id) {
       _voiceDeleteConfirmId = null;
+      if (_modalPreviewVoiceId === id) stopModalPreview();
+      if (_voiceEditingId === id) cancelEditCustomVoice();
       try {
         const res = await fetch('/api/custom-voices/delete', {
           method: 'POST',
@@ -1644,15 +2072,63 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       }
     }
 
-    function previewCustomVoiceInModal(id) {
-      if (!_voiceExtStatus || !_voiceExtStatus.installed) {
-        switchVoiceExtTab('engine');
-        showVoiceExtFeedback('请先安装或关联本地克隆引擎，再试听专属音色。', 'error');
+    async function previewCustomVoiceInModal(id) {
+      if (_modalPreviewVoiceId === id && _modalPreviewAudio) {
+        stopModalPreview();
         return;
       }
-      const p = document.getElementById('voice-previewer');
-      p.src = `/api/preview-voice?voice=${encodeURIComponent(id)}&t=${Date.now()}`;
-      p.play().catch(() => {});
+      stopMainVoicePreview();
+      stopModalPreview();
+      const item = _voiceCustomItems.find(v => v.id === id);
+      if (!item || item.previewStatus !== 'ready') {
+        triggerRenderCustomVoice(id);
+        return;
+      }
+
+      const reqId = ++_modalPreviewReqId;
+      _modalPreviewVoiceId = id;
+      showVoiceExtFeedback('');
+      renderCustomVoicesRows();
+
+      try {
+        let audioUrl = item.previewUrl || '';
+        if (!audioUrl) {
+          const res = await fetch(`/api/preview-voice?voice=${encodeURIComponent(id)}`);
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.url) throw new Error(data.error || '未获取到试听音频');
+          audioUrl = data.url;
+        }
+        if (reqId !== _modalPreviewReqId) return;
+        const audio = new Audio(audioUrl);
+        _modalPreviewAudio = audio;
+        audio.onended = () => {
+          if (reqId !== _modalPreviewReqId) return;
+          stopModalPreview();
+        };
+        audio.onpause = () => {
+          if (reqId !== _modalPreviewReqId) return;
+          if (_modalPreviewAudio === audio) {
+            _modalPreviewAudio = null;
+            _modalPreviewVoiceId = null;
+            renderCustomVoicesRows();
+          }
+        };
+        audio.onerror = () => {
+          if (reqId !== _modalPreviewReqId) return;
+          stopModalPreview();
+          showVoiceExtFeedback('试听音频播放失败，可尝试点击「重新渲染」。', 'error');
+        };
+        await audio.play();
+        if (reqId !== _modalPreviewReqId) {
+          audio.pause();
+          return;
+        }
+        renderCustomVoicesRows();
+      } catch (err) {
+        if (reqId !== _modalPreviewReqId) return;
+        stopModalPreview();
+        showVoiceExtFeedback(`试听失败：${err.message || '音频无法播放'}`, 'error');
+      }
     }
 
     async function startVoiceExtInstall() {
@@ -2454,47 +2930,63 @@ ${p.hint || ''}
     let _activeAudio = null;
     let _activePlayBtn = null;
     let _previewReqId = 0;
+    let _previewAbortCtrl = null;
 
     function _resetPlayBtn(b) {
       if (!b) return;
       b.innerHTML = '<svg class="play-glyph" viewBox="0 0 16 16"><polygon points="4,2 14,8 4,14"/></svg>';
       b.style.opacity = '1';
+      b.title = '试听声音';
+    }
+
+    function stopMainVoicePreview() {
+      _previewReqId++;
+      if (_previewAbortCtrl) {
+        try { _previewAbortCtrl.abort(); } catch (e) {}
+        _previewAbortCtrl = null;
+      }
+      if (_activeAudio) {
+        _activeAudio.pause();
+        _activeAudio = null;
+      }
+      if (_activePlayBtn) {
+        _resetPlayBtn(_activePlayBtn);
+        _activePlayBtn = null;
+      }
     }
 
     async function previewVoiceAudio(e, voiceId) {
       e.stopPropagation();
       const btn = e.currentTarget;
 
-      // 如果当前正在播放同一个，再次点击则暂停并取消挂起请求
-      if (_activePlayBtn === btn && _activeAudio && !_activeAudio.paused) {
-        _previewReqId++;
-        _activeAudio.pause();
-        _resetPlayBtn(btn);
-        _activeAudio = null;
-        _activePlayBtn = null;
+      // 如果当前正在播放或加载同一个，再次点击则停止并取消请求
+      if (_activePlayBtn === btn && (_activeAudio || _previewAbortCtrl)) {
+        stopMainVoicePreview();
         return;
       }
 
-      // 停止之前的播放或挂起中的请求，并立即恢复旧按钮状态
+      stopModalPreview();
+      stopMainVoicePreview();
       const reqId = ++_previewReqId;
-      if (_activeAudio) {
-        _activeAudio.pause();
-        _activeAudio = null;
-      }
-      if (_activePlayBtn && _activePlayBtn !== btn) {
-        _resetPlayBtn(_activePlayBtn);
-      }
+      const ctrl = new AbortController();
+      _previewAbortCtrl = ctrl;
+      const targetVoice = (voicesList || []).find(v => v.id === voiceId);
+      const timeoutMs = (targetVoice && targetVoice.type === 'custom') ? 185000 : 35000;
+      const timerId = setTimeout(() => ctrl.abort(), timeoutMs);
 
       _activePlayBtn = btn;
-      btn.style.opacity = '0.6';
+      btn.style.opacity = '0.7';
+      btn.title = '正在加载试听音频…（再次点击可取消）';
       btn.innerHTML = '<svg class="icon spin" viewBox="0 0 24 24" style="width: 12px; height: 12px;"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-dasharray="31.4 31.4"/></svg>';
 
       try {
-        const res = await fetch('/api/preview-voice?voice=' + encodeURIComponent(voiceId));
+        const res = await fetch('/api/preview-voice?voice=' + encodeURIComponent(voiceId), { signal: ctrl.signal });
+        clearTimeout(timerId);
         if (reqId !== _previewReqId) return;
-        const data = await res.json();
+        _previewAbortCtrl = null;
+        const data = await res.json().catch(() => ({}));
         if (reqId !== _previewReqId) return;
-        if (!data.url) throw new Error(data.error || '未获取到试听音频');
+        if (!res.ok || !data.url) throw new Error(data.error || `未获取到试听音频 (HTTP ${res.status})`);
 
         const audio = new Audio(data.url);
         _activeAudio = audio;
@@ -2506,12 +2998,12 @@ ${p.hint || ''}
           _activePlayBtn = null;
         };
 
-        audio.onerror = (err) => {
+        audio.onerror = () => {
           if (reqId !== _previewReqId) return;
-          console.error('试听加载失败:', err);
           _resetPlayBtn(btn);
           _activeAudio = null;
           _activePlayBtn = null;
+          alert('试听音频播放失败，请稍后重试或重新渲染样音。');
         };
 
         await audio.play();
@@ -2520,14 +3012,20 @@ ${p.hint || ''}
           return;
         }
         btn.style.opacity = '1';
+        btn.title = '停止试听';
         btn.innerHTML = '<svg viewBox="0 0 16 16" style="width: 10px; height: 10px; fill: currentColor;"><rect x="3" y="2" width="3.5" height="12"/><rect x="9.5" y="2" width="3.5" height="12"/></svg>';
       } catch (err) {
+        clearTimeout(timerId);
         if (reqId !== _previewReqId) return;
-        console.error('试听异常:', err);
+        _previewAbortCtrl = null;
         _resetPlayBtn(btn);
         _activeAudio = null;
         _activePlayBtn = null;
-        alert('试听加载失败: ' + err.message);
+        if (err && err.name === 'AbortError') {
+          alert('试听音频加载超时，请重试。');
+        } else {
+          alert('试听加载失败: ' + (err && err.message ? err.message : '未知错误'));
+        }
       }
     }
 
@@ -3549,12 +4047,14 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             entries = read_custom_voices_raw()
             out = []
             for cv in entries:
+                vid = str(cv.get("id") or "")
                 ref_name = str(cv.get("ref_audio") or "").strip()
                 ref_path = (CUSTOM_VOICE_DIR / ref_name) if ref_name else None
                 exists = bool(ref_path and ref_path.is_file())
                 dur = get_video_duration(str(ref_path)) if exists else 0.0
+                rstate = get_custom_voice_render_state(vid)
                 out.append({
-                    "id": str(cv.get("id") or ""),
+                    "id": vid,
                     "name": str(cv.get("name") or ""),
                     "role": str(cv.get("role") or "专属克隆音色"),
                     "tag": str(cv.get("tag") or "F5-TTS · 本地克隆"),
@@ -3562,6 +4062,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     "ref_text": str(cv.get("ref_text") or ""),
                     "exists": exists,
                     "duration": round(dur, 1) if dur > 0 else 0.0,
+                    "previewReady": rstate["previewReady"],
+                    "previewStatus": rstate["previewStatus"],
+                    "previewError": rstate["previewError"],
+                    "previewUrl": rstate["previewUrl"],
                 })
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3578,68 +4082,61 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             return
 
         elif path == "/api/preview-voice":
-            all_v = get_all_voices()
+            all_v = get_all_voices(include_unready=True)
             raw_vid = query.get("voice", [all_v[0]["id"]])[0]
             voice_entry = next((v for v in all_v if v["id"] == raw_vid), all_v[0])
-            safe_vid = re.sub(r"[^a-zA-Z0-9_-]", "", str(voice_entry["id"])) or "default"
+            safe_vid = safe_voice_id(voice_entry["id"])
             preview_file = OUTPUT_DIR / f"preview_{safe_vid}.mp3"
 
-            if not preview_file.exists():
+            if not is_preview_file_ready(preview_file):
                 try:
                     if voice_entry.get("type") == "custom":
-                        ok, err_msg = check_custom_tts_available()
+                        ok, err_msg, _ = render_custom_voice_preview_sync(voice_entry, gen=0)
                         if not ok:
                             self.send_response(500)
                             self.send_header("Content-Type", "application/json; charset=utf-8")
                             self.end_headers()
-                            self.wfile.write(json.dumps({"error": err_msg}).encode("utf-8"))
+                            self.wfile.write(json.dumps({"error": err_msg}, ensure_ascii=False).encode("utf-8"))
                             return
-                        custom_runner = BASE_DIR / "custom_voice_tts.py"
-                        ref_audio = CUSTOM_VOICE_DIR / voice_entry.get("ref_audio", "my_recording.wav")
-                        ref_text = voice_entry.get("ref_text", "")
-                        py_bin = get_custom_tts_python()
-                        cmd = [
-                            py_bin, str(custom_runner),
-                            "--text", f"你好，我是{voice_entry['name']}，很高兴为您带来本期教程解说。",
-                            "--output-audio", str(preview_file),
-                            "--output-srt", str(preview_file.with_suffix(".srt")),
-                            "--ref-audio", str(ref_audio),
-                            "--ref-text", ref_text
-                        ]
-                        subprocess.run(cmd, env=get_custom_tts_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
                     else:
                         if voice_entry.get("lang") == "en":
                             text = f"Hi! I'm {voice_entry['name']}, ready to narrate your software tutorial."
                         else:
                             text = f"你好，我是{voice_entry['name']}，很高兴为您带来本期功能教程解说。"
-                        cmd = get_edge_tts_cmd() + ["--voice", voice_entry["voice_id"], "--text", text, "--write-media", str(preview_file)]
-                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+                        tmp_preview = OUTPUT_DIR / f"preview_{safe_vid}_tmp_{os.getpid()}_{uuid.uuid4().hex[:4]}.mp3"
+                        cmd = get_edge_tts_cmd() + ["--voice", voice_entry["voice_id"], "--text", text, "--write-media", str(tmp_preview)]
+                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+                        if proc.returncode == 0 and is_preview_file_ready(tmp_preview):
+                            os.replace(str(tmp_preview), str(preview_file))
+                        else:
+                            tmp_preview.unlink(missing_ok=True)
+                            detail = extract_subprocess_error(proc.stderr, proc.stdout)
+                            raise RuntimeError(detail or "生成试听音频失败，请检查网络连接")
                 except subprocess.TimeoutExpired:
-                    preview_file.unlink(missing_ok=True)
                     self.send_response(504)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.end_headers()
-                    self.wfile.write(json.dumps({"error": "试听音频合成超时，请检查网络连接"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({"error": "试听音频合成超时，请检查网络连接"}, ensure_ascii=False).encode("utf-8"))
                     return
                 except Exception as e:
-                    preview_file.unlink(missing_ok=True)
                     self.send_response(500)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.end_headers()
-                    self.wfile.write(json.dumps({"error": f"试听合成异常: {str(e)}"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({"error": f"试听合成异常: {str(e)}"}, ensure_ascii=False).encode("utf-8"))
                     return
 
-            if not preview_file.exists():
+            if not is_preview_file_ready(preview_file):
                 self.send_response(500)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(json.dumps({"error": "生成试听音频失败，请检查网络连接或运行依赖"}).encode("utf-8"))
+                self.wfile.write(json.dumps({"error": "生成试听音频失败，请检查网络连接或运行依赖"}, ensure_ascii=False).encode("utf-8"))
                 return
 
+            mtime_ms = int(preview_file.stat().st_mtime * 1000)
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
-            self.wfile.write(json.dumps({"url": f"/media?path={urllib.parse.quote(str(preview_file))}"}).encode("utf-8"))
+            self.wfile.write(json.dumps({"url": f"/media?path={urllib.parse.quote(str(preview_file))}&v={mtime_ms}"}).encode("utf-8"))
             return
 
         elif path == "/api/pronunciation":
@@ -3987,42 +4484,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     raise ValueError("请输入参考音频里对应的文字内容")
                 if not audio_b64:
                     raise ValueError("请先上传参考音频文件（建议 5~15 秒干净人声）")
-                if "," in audio_b64 and audio_b64.startswith("data:"):
-                    audio_b64 = audio_b64.split(",", 1)[1]
-                raw_bytes = base64.b64decode(audio_b64)
-                if len(raw_bytes) > 20 * 1024 * 1024:
-                    raise ValueError("参考音频不能超过 20 MB")
-                ext = Path(filename).suffix.lower()
-                if ext not in (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".webm", ".aac"):
-                    raise ValueError("仅支持 wav / mp3 / m4a / flac / ogg / webm / aac 格式")
-                if not shutil.which("ffmpeg"):
-                    raise RuntimeError("未检测到 FFmpeg，无法转码参考音频")
 
                 voice_id = f"clone_{uuid.uuid4().hex[:8]}"
-                tmp_in = UPLOADS_DIR / f"{voice_id}{ext}"
-                out_name = f"{voice_id}.wav"
-                out_wav = CUSTOM_VOICE_DIR / out_name
-                tmp_in.write_bytes(raw_bytes)
-                try:
-                    conv = subprocess.run(
-                        [
-                            "ffmpeg", "-y", "-i", str(tmp_in),
-                            "-ac", "1", "-ar", "24000", "-sample_fmt", "s16",
-                            str(out_wav),
-                        ],
-                        capture_output=True, text=True, timeout=45,
-                    )
-                    if conv.returncode != 0 or not out_wav.exists():
-                        raise RuntimeError("音频转码失败，请确认文件未损坏")
-                    dur = get_video_duration(str(out_wav))
-                    if dur < 1.5:
-                        out_wav.unlink(missing_ok=True)
-                        raise ValueError(f"参考音频太短（仅 {dur:.1f}s），请提供 5~15 秒的清晰人声")
-                    if dur > 45.0:
-                        out_wav.unlink(missing_ok=True)
-                        raise ValueError(f"参考音频太长（{dur:.1f}s），请裁剪到 5~15 秒（最多 45 秒）")
-                finally:
-                    tmp_in.unlink(missing_ok=True)
+                out_name, _, dur = transcode_custom_ref_audio(voice_id, filename, audio_b64, f"{voice_id}.wav")
 
                 entries = read_custom_voices_raw()
                 new_entry = {
@@ -4036,10 +4500,136 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 entries.insert(0, new_entry)
                 write_custom_voices_raw(entries)
 
+                engine_ok, engine_err = check_custom_tts_available()
+                if engine_ok:
+                    rstate = start_custom_voice_preview_job(new_entry, force=True)
+                    preview_started = True
+                    preview_msg = ""
+                else:
+                    rstate = get_custom_voice_render_state(voice_id)
+                    preview_started = False
+                    preview_msg = engine_err
+
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(json.dumps({"success": True, "voice": {**new_entry, "exists": True, "duration": round(dur, 1)}}, ensure_ascii=False).encode("utf-8"))
+                self.wfile.write(json.dumps({
+                    "success": True,
+                    "previewStarted": preview_started,
+                    "previewMessage": preview_msg,
+                    "voice": {**new_entry, "exists": True, "duration": round(dur, 1), **rstate},
+                }, ensure_ascii=False).encode("utf-8"))
+                return
+
+            elif path == "/api/custom-voices/update":
+                data = self._read_json_body()
+                target_id = str(data.get("id") or "").strip()
+                name = str(data.get("name") or "").strip()[:32]
+                role = str(data.get("role") or "专属克隆音色").strip()[:32] or "专属克隆音色"
+                ref_text = str(data.get("refText") or "").strip()
+                filename = str(data.get("filename") or "sample.wav").strip()
+                audio_b64 = str(data.get("audioBase64") or "").strip()
+                if not target_id:
+                    raise ValueError("缺少音色 id")
+                if not name:
+                    raise ValueError("请输入音色名称")
+                if not ref_text:
+                    raise ValueError("请输入参考音频里对应的文字内容")
+
+                entries = read_custom_voices_raw()
+                idx = next((i for i, cv in enumerate(entries) if str(cv.get("id") or "") == target_id), -1)
+                if idx < 0:
+                    raise ValueError("未找到指定克隆音色")
+
+                old_entry = entries[idx]
+                old_ref_name = str(old_entry.get("ref_audio") or "").strip()
+                tag = str(data.get("tag") or old_entry.get("tag") or "F5-TTS · 本地克隆").strip()[:32] or "F5-TTS · 本地克隆"
+                new_ref_name = old_ref_name
+                audio_replaced = False
+                if audio_b64:
+                    safe_vid = safe_voice_id(target_id)
+                    new_ref_name, _, dur = transcode_custom_ref_audio(
+                        target_id, filename, audio_b64, f"{safe_vid}_{uuid.uuid4().hex[:6]}.wav"
+                    )
+                    audio_replaced = True
+                else:
+                    old_ref_path = (CUSTOM_VOICE_DIR / old_ref_name) if old_ref_name else None
+                    dur = get_video_duration(str(old_ref_path)) if (old_ref_path and old_ref_path.is_file()) else 0.0
+
+                updated_entry = {
+                    **old_entry,
+                    "id": target_id,
+                    "name": name,
+                    "role": role,
+                    "tag": tag,
+                    "ref_audio": new_ref_name,
+                    "ref_text": ref_text,
+                }
+                entries[idx] = updated_entry
+                write_custom_voices_raw(entries)
+                if audio_replaced and old_ref_name and old_ref_name != new_ref_name:
+                    remove_unshared_ref_audio(old_ref_name, entries)
+
+                needs_rerender = (
+                    name != str(old_entry.get("name") or "")
+                    or ref_text != str(old_entry.get("ref_text") or "")
+                    or audio_replaced
+                )
+                preview_started = False
+                preview_msg = ""
+                if needs_rerender or not is_preview_file_ready(get_custom_preview_path(target_id)):
+                    cancel_custom_voice_preview_job(target_id)
+                    remove_preview_files(target_id)
+                    engine_ok, engine_err = check_custom_tts_available()
+                    if engine_ok:
+                        rstate = start_custom_voice_preview_job(updated_entry, force=True)
+                        preview_started = True
+                    else:
+                        rstate = get_custom_voice_render_state(target_id)
+                        preview_msg = engine_err
+                else:
+                    rstate = get_custom_voice_render_state(target_id)
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "success": True,
+                    "needsRerender": needs_rerender,
+                    "previewStarted": preview_started,
+                    "previewMessage": preview_msg,
+                    "voice": {
+                        **updated_entry,
+                        "exists": bool(new_ref_name and (CUSTOM_VOICE_DIR / new_ref_name).is_file()),
+                        "duration": round(dur, 1) if dur > 0 else 0.0,
+                        **rstate,
+                    },
+                }, ensure_ascii=False).encode("utf-8"))
+                return
+
+            elif path == "/api/custom-voices/render-preview":
+                data = self._read_json_body()
+                target_id = str(data.get("id") or "").strip()
+                force = bool(data.get("force", True))
+                if not target_id:
+                    raise ValueError("缺少音色 id")
+                entries = read_custom_voices_raw()
+                entry = next((cv for cv in entries if str(cv.get("id") or "") == target_id), None)
+                if not entry:
+                    raise ValueError("未找到指定克隆音色")
+                engine_ok, engine_err = check_custom_tts_available()
+                if not engine_ok:
+                    raise RuntimeError(engine_err)
+                ref_name = str(entry.get("ref_audio") or "").strip()
+                if not ref_name or not (CUSTOM_VOICE_DIR / ref_name).is_file():
+                    raise RuntimeError("参考音频文件缺失，请先点击「编辑」重新上传参考音频。")
+                if force:
+                    remove_preview_files(target_id)
+                rstate = start_custom_voice_preview_job(entry, force=force)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True, **rstate}, ensure_ascii=False).encode("utf-8"))
                 return
 
             elif path == "/api/custom-voices/delete":
@@ -4057,22 +4647,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         kept.append(cv)
                 if not removed:
                     raise ValueError("未找到指定克隆音色")
+                cancel_custom_voice_preview_job(target_id)
                 write_custom_voices_raw(kept)
-                ref_name = str(removed.get("ref_audio") or "").strip()
-                if ref_name:
-                    ref_p = (CUSTOM_VOICE_DIR / ref_name).resolve()
-                    try:
-                        if ref_p.parent == CUSTOM_VOICE_DIR.resolve() and ref_p.exists():
-                            # Avoid deleting shared sample audio used by another voice entry
-                            still_used = any(str(cv.get("ref_audio") or "").strip() == ref_name for cv in kept)
-                            if not still_used:
-                                ref_p.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-                # Clean cached preview audio if present
-                safe_vid = re.sub(r"[^a-zA-Z0-9_\-]", "", target_id)
-                if safe_vid:
-                    (OUTPUT_DIR / f"preview_{safe_vid}.mp3").unlink(missing_ok=True)
+                remove_unshared_ref_audio(removed.get("ref_audio"), kept)
+                remove_preview_files(target_id)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
