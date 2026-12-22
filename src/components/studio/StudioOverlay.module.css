@@ -22,7 +22,7 @@
 		18px + 100vw - env(titlebar-area-width, 100vw) - env(titlebar-area-x, 0px)
 	);
 	background: var(--bg);
-	border-bottom: 1px solid var(--border);
+	border-bottom: 1px solid var(--shell-rule-soft);
 	-webkit-app-region: drag;
 	app-region: drag;
 	user-select: none;
@@ -36,24 +36,70 @@
 	flex-shrink: 0;
 }
 
+.brandText {
+	font: 600 13.5px var(--font-body);
+	color: var(--fg);
+	white-space: nowrap;
+}
+
+.versionTag {
+	font: 600 10px/1 var(--font-mono);
+	padding: 3px 6px;
+	border-radius: 5px;
+	background: var(--accent-soft);
+	color: var(--brand-lo);
+	border: 1px solid var(--accent-border);
+	flex-shrink: 0;
+}
+
 .backBtn {
 	display: inline-flex;
 	align-items: center;
 	gap: 6px;
 	height: 30px;
-	padding: 0 12px;
-	border-radius: 7px;
+	padding: 0 11px;
+	border-radius: 8px;
 	border: 1px solid var(--border);
 	background: var(--surface);
 	color: var(--fg);
 	font: 500 12.5px var(--font-body);
 	cursor: pointer;
+	flex-shrink: 0;
+	white-space: nowrap;
 	-webkit-app-region: no-drag;
 	app-region: no-drag;
+	transition: background var(--motion-fast) var(--ease), border-color var(--motion-fast) var(--ease);
 }
 
 .backBtn:hover {
-	background: var(--surface-2);
+	background: var(--surface-1);
+	border-color: var(--border-hi);
+}
+
+.historySelect {
+	height: 30px;
+	max-width: 240px;
+	padding: 0 8px;
+	border-radius: 8px;
+	border: 1px solid var(--border);
+	background: var(--surface);
+	color: var(--fg-2);
+	font: 500 11.5px var(--font-body);
+	cursor: pointer;
+	outline: none;
+	flex-shrink: 0;
+	-webkit-app-region: no-drag;
+	app-region: no-drag;
+	transition: border-color var(--motion-fast) var(--ease);
+}
+
+.historySelect:hover {
+	border-color: var(--border-hi);
+}
+
+.historySelect:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 1px;
 }
 
 .sep {
@@ -63,10 +109,36 @@
 	flex-shrink: 0;
 }
 
-.brandText {
-	font: 600 13.5px var(--font-body);
-	color: var(--fg);
+.spacer {
+	flex: 1;
+	min-width: 12px;
+}
+
+.engineStatus {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	flex-shrink: 0;
 	white-space: nowrap;
+}
+
+.engineText {
+	font: 400 11px var(--font-mono);
+	color: var(--meta);
+}
+
+.onlineDot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--success);
+	flex-shrink: 0;
+}
+
+@media (max-width: 1080px) {
+	.engineText {
+		display: none;
+	}
 }
 
 .frame {

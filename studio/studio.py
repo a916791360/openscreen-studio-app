@@ -201,42 +201,47 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
   <title>OpenScreen Studio</title>
   <style>
     :root, [data-theme="dark"] {
-      --bg-base: #090b10;
-      --bg-surface: #131722;
-      --bg-surface-raised: #1a202c;
-      --bg-surface-hover: #222a3a;
-      --bg-well: #0c0f17;
-      --bg-header: #0e121a;
+      --bg-base: #0a0d12;
+      --bg-grad: radial-gradient(ellipse at 50% 0%, #13171f 0%, #0a0d12 60%);
+      --bg-surface: #14181f;
+      --bg-surface-raised: #1c2029;
+      --bg-surface-hover: #252a35;
+      --bg-well: #10141b;
+      --bg-header: #191d26;
 
-      --text-primary: #f1f5f9;
-      --text-secondary: #94a3b8;
-      --text-muted: #64748b;
+      --text-primary: #e6e9ef;
+      --text-secondary: #8b95a3;
+      --text-muted: #7a8491;
 
-      --border-subtle: rgba(255, 255, 255, 0.07);
-      --border-default: rgba(255, 255, 255, 0.12);
-      --border-focus: #3b82f6;
+      --border-subtle: #1c2029;
+      --border-default: #252a35;
+      --border-focus: #10b981;
 
-      --card-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 4px 16px rgba(0, 0, 0, 0.4);
-      --card-shadow-hover: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 6px 20px rgba(0, 0, 0, 0.5);
+      --card-shadow: 0 0 0 1px #252a35, 0 1px 2px rgba(0, 0, 0, 0.40), 0 4px 12px -4px rgba(0, 0, 0, 0.50);
+      --card-shadow-hover: 0 0 0 1px #3a4150, 0 6px 20px -4px rgba(0, 0, 0, 0.55);
 
-      --color-accent: #3b82f6;
-      --color-accent-hover: #2563eb;
-      --color-accent-subtle: rgba(59, 130, 246, 0.12);
-      --color-accent-text: #60a5fa;
+      --color-accent: #10b981;
+      --color-accent-hover: #34d399;
+      --color-accent-on: #0a0d12;
+      --color-accent-subtle: rgba(16, 185, 129, 0.14);
+      --color-accent-border: rgba(16, 185, 129, 0.28);
+      --color-accent-glow: rgba(16, 185, 129, 0.35);
+      --color-accent-text: #34d399;
 
       --color-success: #10b981;
-      --color-success-subtle: rgba(16, 185, 129, 0.12);
-      --color-warning: #f59e0b;
-      --color-warning-subtle: rgba(245, 158, 11, 0.12);
-      --color-danger: #ef4444;
-      --color-danger-subtle: rgba(239, 68, 68, 0.12);
+      --color-success-subtle: rgba(16, 185, 129, 0.14);
+      --color-warning: #fbbf24;
+      --color-warning-subtle: rgba(251, 191, 36, 0.14);
+      --color-danger: #f87171;
+      --color-danger-subtle: rgba(248, 113, 113, 0.14);
 
-      --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Segoe UI", Roboto, sans-serif;
-      --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+      --font-display: "Geist", system-ui, -apple-system, "PingFang SC", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+      --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
     }
 
     [data-theme="light"] {
-      --bg-base: #f8fafc;
+      --bg-base: #eaeef3;
+      --bg-grad: radial-gradient(ellipse 1200px 800px at 50% -200px, #ffffff 0%, #f1f5f9 80%);
       --bg-surface: #ffffff;
       --bg-surface-raised: #f1f5f9;
       --bg-surface-hover: #e2e8f0;
@@ -244,32 +249,37 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       --bg-header: #ffffff;
 
       --text-primary: #0f172a;
-      --text-secondary: #475569;
-      --text-muted: #94a3b8;
+      --text-secondary: #334155;
+      --text-muted: #64748b;
 
-      --border-subtle: rgba(0, 0, 0, 0.06);
-      --border-default: rgba(0, 0, 0, 0.12);
-      --border-focus: #2563eb;
+      --border-subtle: #e6eaef;
+      --border-default: #cbd5e1;
+      --border-focus: #10b981;
 
-      --card-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 2px 8px rgba(0, 0, 0, 0.04);
-      --card-shadow-hover: 0 0 0 1px rgba(0, 0, 0, 0.14), 0 4px 12px rgba(0, 0, 0, 0.06);
+      --card-shadow: 0 0 0 1px #e2e8f0, 0 1px 2px rgba(15, 23, 42, 0.03), 0 2px 8px -2px rgba(15, 23, 42, 0.05);
+      --card-shadow-hover: 0 0 0 1px #cbd5e1, 0 4px 12px -2px rgba(15, 23, 42, 0.08);
 
-      --color-accent: #2563eb;
-      --color-accent-hover: #1d4ed8;
-      --color-accent-subtle: rgba(37, 99, 235, 0.08);
-      --color-accent-text: #2563eb;
+      --color-accent: #10b981;
+      --color-accent-hover: #059669;
+      --color-accent-on: #04221a;
+      --color-accent-subtle: rgba(16, 185, 129, 0.10);
+      --color-accent-border: rgba(16, 185, 129, 0.28);
+      --color-accent-glow: rgba(16, 185, 129, 0.28);
+      --color-accent-text: #059669;
 
-      --color-success: #059669;
-      --color-success-subtle: rgba(5, 150, 105, 0.08);
+      --color-success: #10b981;
+      --color-success-subtle: rgba(16, 185, 129, 0.10);
       --color-warning: #d97706;
-      --color-warning-subtle: rgba(217, 119, 6, 0.08);
+      --color-warning-subtle: rgba(217, 119, 6, 0.10);
       --color-danger: #dc2626;
-      --color-danger-subtle: rgba(220, 38, 38, 0.08);
+      --color-danger-subtle: rgba(220, 38, 38, 0.10);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       background-color: var(--bg-base);
+      background-image: var(--bg-grad);
+      background-attachment: fixed;
       color: var(--text-primary);
       font-family: var(--font-display);
       font-size: 13px;
@@ -331,10 +341,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     }
     .btn-primary {
       background: var(--color-accent);
-      color: #ffffff;
+      color: var(--color-accent-on);
       border-color: var(--color-accent);
       font-weight: 600;
-      box-shadow: 0 1px 3px rgba(37, 99, 235, 0.3);
+      box-shadow: 0 2px 8px -2px var(--color-accent-glow);
     }
     .btn-primary:hover:not(:disabled) {
       background: var(--color-accent-hover);
@@ -342,13 +352,13 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     }
     .btn-subtle {
       background: var(--color-accent-subtle);
-      border-color: rgba(59, 130, 246, 0.25);
+      border-color: var(--color-accent-border);
       color: var(--color-accent-text);
       font-weight: 600;
     }
     .btn-subtle:hover:not(:disabled) {
       background: var(--color-accent);
-      color: #ffffff;
+      color: var(--color-accent-on);
       border-color: var(--color-accent);
     }
 
@@ -387,7 +397,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     .tag-active {
       background: var(--color-accent-subtle);
       color: var(--color-accent-text);
-      border-color: rgba(59, 130, 246, 0.3);
+      border-color: var(--color-accent-border);
       font-weight: 600;
     }
 
@@ -433,7 +443,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     }
     .play-btn:hover {
       background: var(--color-accent);
-      color: #fff;
+      color: var(--color-accent-on);
       border-color: var(--color-accent);
     }
     .play-btn:active {
@@ -465,7 +475,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 <body>
 
   <!-- Top Tool Header -->
-  <header style="background: var(--bg-header); border-bottom: 1px solid var(--border-subtle); position: sticky; top: 0; z-index: 100;">
+  <header id="studio-sub-header" style="background: var(--bg-header); border-bottom: 1px solid var(--border-subtle); position: sticky; top: 0; z-index: 100;">
     <div style="max-width: 1400px; margin: 0 auto; padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
       <div style="display: flex; align-items: center; gap: 10px;">
         <button class="btn btn-sm" id="btn-back-to-editor" onclick="returnToDesktopEditor()" style="display: none; gap: 5px; font-weight: 600;">
@@ -998,6 +1008,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'openscreen-studio:load-handoff' && msg.videoPath) {
         await loadDesktopHandoff(msg.videoPath, msg.handoffPath || '', msg.isExported !== false);
+      } else if (msg.type === 'openscreen-studio:load-history' && msg.idx !== undefined) {
+        await loadHistoryProject(String(msg.idx));
       } else if (msg.type === 'openscreen-studio:set-theme' && (msg.theme === 'dark' || msg.theme === 'light')) {
         document.documentElement.setAttribute('data-theme', msg.theme);
         try { localStorage.setItem('studio_theme', msg.theme); } catch (e) {}
@@ -1015,8 +1027,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         const backBtn = document.getElementById('btn-back-to-editor');
         if (backBtn) backBtn.style.display = 'inline-flex';
       } else if (HAS_DESKTOP_BAR) {
-        const brandEl = document.getElementById('studio-brand-text');
-        if (brandEl) brandEl.style.display = 'none';
+        const subHeader = document.getElementById('studio-sub-header');
+        if (subHeader) subHeader.style.display = 'none';
       }
       await loadLlmConfig();
       await loadVoices();
@@ -1130,13 +1142,17 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         const res = await fetch('/api/projects');
         const data = await res.json();
         historyProjects = data.projects || [];
+        const historyOptions = historyProjects.map((p, idx) => ({
+          idx: String(idx),
+          label: `${(p.createdAt || '').slice(5, 16)} · ${p.videoName || '未命名'} (${(p.phases || []).length}镜)`
+        }));
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: 'openscreen-studio:history-updated', items: historyOptions }, '*');
+        }
         const sel = document.getElementById('history-project-select');
         if (!sel) return;
         sel.innerHTML = `<option value="">📂 历史项目回载 (${historyProjects.length})</option>` +
-          historyProjects.map((p, idx) => {
-            const label = `${(p.createdAt || '').slice(5, 16)} · ${p.videoName || '未命名'} (${(p.phases || []).length}镜)`;
-            return `<option value="${idx}">${label}</option>`;
-          }).join('');
+          historyOptions.map(opt => `<option value="${opt.idx}">${opt.label}</option>`).join('');
       } catch (e) {}
     }
 

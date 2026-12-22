@@ -1,7 +1,7 @@
 import { ArrowLeft, Loader2, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import logoMark from "@/assets/openscreen-mark.png";
-import { useTheme } from "@/hooks/useTheme";
+import type { Theme } from "@/hooks/useTheme";
 import styles from "./StudioOverlay.module.css";
 
 export interface StudioHandoffTarget {
@@ -11,20 +11,43 @@ export interface StudioHandoffTarget {
 	nonce: number;
 }
 
+interface StudioHistoryOption {
+	idx: string;
+	label: string;
+}
+
 interface StudioOverlayProps {
 	open: boolean;
 	target: StudioHandoffTarget | null;
 	onClose: () => void;
 }
 
+function readDocumentTheme(): Theme {
+	return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+}
+
 export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
-	const { theme } = useTheme();
+	const [theme, setTheme] = useState<Theme>(() => readDocumentTheme());
 	const iframeRef = useRef<HTMLIFrameElement | null>(null);
 	const [baseUrl, setBaseUrl] = useState<string | null>(null);
 	const [initialSrc, setInitialSrc] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [historyItems, setHistoryItems] = useState<StudioHistoryOption[]>([]);
+	const [selectedHistory, setSelectedHistory] = useState("");
 	const lastSentNonceRef = useRef<number>(-1);
+
+	// Observe the root data-theme attribute because EditorTopBar calls its own useTheme() instance.
+	useEffect(() => {
+		const sync = () => setTheme(readDocumentTheme());
+		sync();
+		const observer = new MutationObserver(sync);
+		observer.observe(document.documentElement, {
+			attributes: true,
+			attributeFilter: ["data-theme"],
+		});
+		return () => observer.disconnect();
+	}, []);
 
 	const startSidecar = useCallback(async () => {
 		setLoading(true);
@@ -43,9 +66,10 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 				return;
 			}
 			setBaseUrl(res.url);
+			const activeTheme = readDocumentTheme();
 			setInitialSrc((prev) => {
 				if (prev) return prev;
-				const params = new URLSearchParams({ embedded: "1", desktopBar: "1", theme });
+				const params = new URLSearchParams({ embedded: "1", desktopBar: "1", theme: activeTheme });
 				if (target?.videoPath) params.set("video", target.videoPath);
 				if (target?.handoffPath) params.set("handoff", target.handoffPath);
 				lastSentNonceRef.current = target?.nonce ?? -1;
@@ -56,7 +80,7 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			setError(err instanceof Error ? err.message : String(err));
 			setLoading(false);
 		}
-	}, [target, theme]);
+	}, [target]);
 
 	useEffect(() => {
 		if (!open) return;
@@ -83,22 +107,32 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 		lastSentNonceRef.current = target.nonce;
 	}, [open, baseUrl, initialSrc, target]);
 
-	// Sync light/dark theme to embedded Studio
+	// Sync light/dark theme to embedded Studio whenever Editor theme changes
 	useEffect(() => {
-		if (!open || !initialSrc) return;
+		if (!initialSrc) return;
 		iframeRef.current?.contentWindow?.postMessage(
 			{ type: "openscreen-studio:set-theme", theme },
 			"*",
 		);
-	}, [open, initialSrc, theme]);
+	}, [initialSrc, theme]);
 
-	// Listen for "返回编辑器" inside Studio iframe
+	// Listen for messages from embedded Studio iframe
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
-			if (event.data && typeof event.data === "object") {
-				if (event.data.type === "openscreen-studio:back-to-editor") {
-					onClose();
-				}
+			if (!event.data || typeof event.data !== "object") return;
+			const msg = event.data as { type?: string; items?: unknown };
+			if (msg.type === "openscreen-studio:back-to-editor") {
+				onClose();
+			} else if (msg.type === "openscreen-studio:history-updated" && Array.isArray(msg.items)) {
+				setHistoryItems(
+					msg.items.filter(
+						(item): item is StudioHistoryOption =>
+							Boolean(item) &&
+							typeof item === "object" &&
+							typeof (item as StudioHistoryOption).idx === "string" &&
+							typeof (item as StudioHistoryOption).label === "string",
+					),
+				);
 			}
 		};
 		window.addEventListener("message", onMessage);
@@ -116,11 +150,22 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 	}, [open, initialSrc, error, onClose]);
 
 	const syncThemeToFrame = useCallback(() => {
+		const activeTheme = readDocumentTheme();
+		setTheme(activeTheme);
 		iframeRef.current?.contentWindow?.postMessage(
-			{ type: "openscreen-studio:set-theme", theme },
+			{ type: "openscreen-studio:set-theme", theme: activeTheme },
 			"*",
 		);
-	}, [theme]);
+	}, []);
+
+	const handleHistorySelect = useCallback((idx: string) => {
+		setSelectedHistory(idx);
+		if (!idx) return;
+		iframeRef.current?.contentWindow?.postMessage(
+			{ type: "openscreen-studio:load-history", idx },
+			"*",
+		);
+	}, []);
 
 	// Keep iframe mounted once loaded so switching back and forth preserves scripts/audio state
 	if (!open && !initialSrc) return null;
@@ -134,11 +179,31 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			<div className={styles.titlebar}>
 				<img src={logoMark} alt="" aria-hidden className={styles.logoMark} />
 				<span className={styles.brandText}>OpenScreen Studio</span>
+				<span className={styles.versionTag}>V4.0</span>
 				<span className={styles.sep} aria-hidden />
 				<button type="button" className={styles.backBtn} onClick={onClose}>
 					<ArrowLeft size={14} />
 					<span>返回编辑器</span>
 				</button>
+				<select
+					className={styles.historySelect}
+					value={selectedHistory}
+					onChange={(e) => handleHistorySelect(e.target.value)}
+					title="一键回载历史项目快照（还原视频、文案、分镜秒数、打码区间与音色）"
+					aria-label="历史项目回载"
+				>
+					<option value="">历史项目回载 ({historyItems.length})</option>
+					{historyItems.map((item) => (
+						<option key={item.idx} value={item.idx}>
+							{item.label}
+						</option>
+					))}
+				</select>
+				<div className={styles.spacer} />
+				<div className={styles.engineStatus} title="服务在线">
+					<span className={styles.engineText}>Engine: F5-TTS · Edge-TTS · OpenScreen</span>
+					<span className={styles.onlineDot} aria-hidden />
+				</div>
 			</div>
 			{loading && !initialSrc ? (
 				<div className={styles.stateScreen}>
