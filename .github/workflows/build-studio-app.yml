@@ -18,7 +18,7 @@ permissions:
 jobs:
   build-macos-arm64:
     name: macOS Apple Silicon (arm64) DMG
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,6 +46,10 @@ jobs:
         run: |
           mkdir -p electron/native/bin/darwin-arm64
           gh run download 48903003717 --repo getopenscreen/openscreen --name whisper-stt-darwin-arm64 --dir electron/native/bin/darwin-arm64
+          if [ -f electron/native/bin/darwin-arm64/whisper-stt-darwin-arm64.tar.gz ]; then
+            tar -xzf electron/native/bin/darwin-arm64/whisper-stt-darwin-arm64.tar.gz -C electron/native/bin/darwin-arm64
+            rm -f electron/native/bin/darwin-arm64/whisper-stt-darwin-arm64.tar.gz
+          fi
           find electron/native/bin/darwin-arm64 -maxdepth 2 -type f -name "whisper-stt-server" -exec chmod +x {} \;
           ls -la electron/native/bin/darwin-arm64
 
@@ -194,9 +198,9 @@ jobs:
         with:
           name: openscreen-studio-windows-x64
           path: |
-            release/**/*.exe
-            release/**/*.exe.blockmap
-            release/**/latest.yml
+            release/*/*.Setup.*.exe
+            release/*/*.Setup.*.exe.blockmap
+            release/*/latest.yml
           if-no-files-found: error
           retention-days: 30
 
