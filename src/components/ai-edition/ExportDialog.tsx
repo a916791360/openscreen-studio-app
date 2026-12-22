@@ -6,7 +6,7 @@
 // Format/quality/GIF options live in the dialog's local state. The
 // dialog uses the new shell's modal style.
 
-import { Download, FileVideo, FolderOpen, Loader2, Star } from "lucide-react";
+import { Download, FileVideo, FolderOpen, Loader2, Mic, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useScopedT } from "@/contexts/I18nContext";
@@ -157,9 +157,10 @@ interface ExportDialogProps {
 	open: boolean;
 	onClose: () => void;
 	document: AxcutDocument | null;
+	onSendToStudio?: (videoPath: string) => void;
 }
 
-export function ExportDialog({ open, onClose, document }: ExportDialogProps) {
+export function ExportDialog({ open, onClose, document, onSendToStudio }: ExportDialogProps) {
 	const t = useScopedT("editor");
 	const ts = useScopedT("settings");
 	// No usable GPU: the export still applies every effect (output is identical), it
@@ -703,6 +704,7 @@ export function ExportDialog({ open, onClose, document }: ExportDialogProps) {
 					error={error}
 					pct={pct}
 					savedPath={savedPath}
+					onSendToStudio={onSendToStudio}
 					starPrompt={starPrompt}
 					onAnswerStarPrompt={() => {
 						// Starring and declining are the same answer here: the ask is over. Cleared
@@ -830,6 +832,7 @@ function ProgressBlock({
 	error,
 	pct,
 	savedPath,
+	onSendToStudio,
 	starPrompt,
 	onAnswerStarPrompt,
 }: {
@@ -839,6 +842,7 @@ function ProgressBlock({
 	error: string | null;
 	pct: number;
 	savedPath: string | null;
+	onSendToStudio?: (videoPath: string) => void;
 	starPrompt: { store: boolean } | null;
 	onAnswerStarPrompt: () => void;
 }) {
@@ -873,15 +877,28 @@ function ProgressBlock({
 					<span style={{ fontFamily: "var(--font-mono)" }}>{savedPath}</span>
 				</div>
 				{savedPath ? (
-					<button
-						type="button"
-						data-testid="export-show-in-folder"
-						className={`${styles.btn} ${styles.btnSecondary}`}
-						onClick={() => revealExportedFile(savedPath)}
-					>
-						<FolderOpen size={14} />
-						{t("exportDialog.showInFolder")}
-					</button>
+					<div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+						{format === "mp4" && onSendToStudio ? (
+							<button
+								type="button"
+								data-testid="export-send-to-studio"
+								className={`${styles.btn} ${styles.btnPrimary}`}
+								onClick={() => onSendToStudio(savedPath)}
+							>
+								<Mic size={14} />
+								进入 AI 配音与字幕
+							</button>
+						) : null}
+						<button
+							type="button"
+							data-testid="export-show-in-folder"
+							className={`${styles.btn} ${styles.btnSecondary}`}
+							onClick={() => revealExportedFile(savedPath)}
+						>
+							<FolderOpen size={14} />
+							{t("exportDialog.showInFolder")}
+						</button>
+					</div>
 				) : null}
 				{starPrompt ? (
 					<div className={styles.starPrompt} data-testid="export-star-prompt">

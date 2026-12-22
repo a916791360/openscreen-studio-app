@@ -9,6 +9,7 @@ import {
 	Keyboard,
 	Languages,
 	LifeBuoy,
+	Mic,
 	Moon,
 	PanelLeft,
 	Redo2,
@@ -48,6 +49,7 @@ export interface TopBarActions {
 	checkForUpdates: () => void;
 	undo: () => void;
 	redo: () => void;
+	openStudio?: () => void;
 }
 
 interface EditorTopBarProps {
@@ -197,6 +199,19 @@ export function EditorTopBar({
 					>
 						<CircleArrowDown size={15} />
 						<span className={styles.updateLabel}>{tCommon("actions.update")}</span>
+					</button>
+				</Tooltip>
+			) : null}
+			{actions.openStudio ? (
+				<Tooltip content="AI 配音、双语字幕与独立字幕槽">
+					<button
+						type="button"
+						className={styles.studioBtn}
+						aria-label="AI 配音与字幕"
+						onClick={actions.openStudio}
+					>
+						<Mic size={14} />
+						<span className={styles.studioLabel}>AI 配音</span>
 					</button>
 				</Tooltip>
 			) : null}

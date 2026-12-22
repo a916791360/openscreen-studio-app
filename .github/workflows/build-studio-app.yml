@@ -1,0 +1,215 @@
+name: Build OpenScreen Studio App (macOS arm64 + Windows x64)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    name: macOS Apple Silicon (arm64) DMG
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: ./.github/actions/setup
+
+      - name: Verify arm64 runner
+        run: |
+          HOST="$(node -p process.arch)"
+          [ "$HOST" = "arm64" ] || { echo "::error::Expected arm64 runner, got $HOST"; exit 1; }
+
+      - name: Cache Studio runtime (Python + static ffmpeg)
+        uses: actions/cache@v4
+        with:
+          path: studio_runtime
+          key: studio-runtime-darwin-arm64-${{ hashFiles('scripts/prepare-studio-runtime.mjs', 'studio/requirements.txt') }}
+
+      - name: Prepare Studio runtime
+        run: node scripts/prepare-studio-runtime.mjs --platform darwin-arm64
+
+      - name: Stage whisper-stt binaries from upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: getopenscreen/openscreen
+        run: bash scripts/stage-whisper-stt.sh darwin-arm64
+
+      - name: Build Vite + Electron
+        run: npx tsc && npx vite build
+
+      - name: Build native macOS ScreenCaptureKit helper
+        run: npm run build:native:mac
+        env:
+          OPENSCREEN_MAC_HELPER_ARCHS: arm64
+
+      - name: Cache LGPL ffmpeg tree
+        uses: actions/cache@v4
+        with:
+          path: crates/thirdparty
+          key: ffmpeg-macos-arm64-${{ hashFiles('scripts/fetch-ffmpeg-macos.mjs') }}
+
+      - name: Vendor LGPL ffmpeg (for compositor addon)
+        run: npm run fetch:ffmpeg:mac
+
+      - name: Cache Cargo + compositor build tree
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/target
+          key: cargo-macos-arm64-${{ hashFiles('crates/Cargo.lock') }}
+          restore-keys: |
+            cargo-macos-arm64-
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --target aarch64-apple-darwin
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Metal compositor addon
+        run: npm run build:native:compositor:mac
+
+      - name: Stage ONNX Runtime
+        run: npm run fetch:onnxruntime
+
+      - name: Generate third-party licences
+        run: npm run licenses:generate
+
+      - name: Package .app bundle
+        run: npx electron-builder --mac --arm64 --dir --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Ad-hoc sign bundled Studio runtime and .app
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          APP="$(find "release/${VERSION}/mac-arm64" -maxdepth 2 -name "*.app" -type d | head -n1)"
+          [ -d "$APP" ] || { echo "::error::No arm64 .app bundle found"; exit 1; }
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+          # Sign standalone Studio binaries & Python C extensions before signing the outer .app
+          RT="${APP}/Contents/Resources/studio_runtime"
+          if [ -d "$RT" ]; then
+            find "$RT" -type f \( -name "*.dylib" -o -name "*.so" \) -exec codesign --force --sign - {} \;
+            for bin in "$RT/bin/ffmpeg" "$RT/bin/ffprobe" "$RT/python/bin/python3" "$RT/python/bin/python3.12"; do
+              [ -f "$bin" ] && codesign --force --sign - --options runtime --entitlements macos.entitlements "$bin" || true
+            done
+          fi
+
+          codesign --force --deep --sign - \
+            --options runtime \
+            --entitlements macos.entitlements \
+            "$APP"
+          codesign --verify --deep --strict "$APP"
+
+      - name: Create DMG and update ZIP
+        run: |
+          RELEASE_DIR="release/${VERSION}"
+          STAGING="${RELEASE_DIR}/dmg-staging"
+          APP_NAME="$(basename "$APP")"
+          DMG="${RELEASE_DIR}/OpenScreen-Studio-macOS-Apple-Silicon-${VERSION}.dmg"
+          ZIP="${RELEASE_DIR}/OpenScreen-Studio-Mac-arm64-${VERSION}.zip"
+
+          rm -rf "$STAGING" "$DMG" "$ZIP"
+          mkdir -p "$STAGING"
+          cp -R "$APP" "$STAGING/"
+          ln -s /Applications "$STAGING/Applications"
+
+          hdiutil create \
+            -srcfolder "$STAGING" \
+            -volname "OpenScreen Studio" \
+            -fs HFS+ \
+            -fsargs "-c c=64,a=16,e=16" \
+            -format UDBZ \
+            "$DMG"
+          rm -rf "$STAGING"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+          ls -lh "$DMG" "$ZIP"
+
+      - name: Upload macOS arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openscreen-studio-macos-arm64
+          path: |
+            release/**/OpenScreen-Studio-macOS-Apple-Silicon-*.dmg
+            release/**/OpenScreen-Studio-Mac-arm64-*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  build-windows-x64:
+    name: Windows x64 Installer (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: ./.github/actions/setup
+
+      - name: Cache Studio runtime (Python + static ffmpeg)
+        uses: actions/cache@v4
+        with:
+          path: studio_runtime
+          key: studio-runtime-win32-x64-${{ hashFiles('scripts/prepare-studio-runtime.mjs', 'studio/requirements.txt') }}
+
+      - name: Prepare Studio runtime
+        run: node scripts/prepare-studio-runtime.mjs --platform win32-x64
+
+      - name: Stage whisper-stt binaries from upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: getopenscreen/openscreen
+        run: bash scripts/stage-whisper-stt.sh win32-x64
+
+      - name: Build Windows installer
+        run: npm run build:win -- --publish never
+
+      - name: List produced installers
+        shell: bash
+        run: ls -lh release/*/*.exe release/*/*.blockmap release/*/latest.yml
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openscreen-studio-windows-x64
+          path: |
+            release/**/*.exe
+            release/**/*.exe.blockmap
+            release/**/latest.yml
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos-arm64, build-windows-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          prerelease: false
+          files: |
+            artifacts/**/*.dmg
+            artifacts/**/*.zip
+            artifacts/**/*.exe
+            artifacts/**/*.blockmap
+            artifacts/**/latest.yml

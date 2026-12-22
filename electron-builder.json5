@@ -1,9 +1,9 @@
 // @see - https://www.electron.build/configuration/configuration
 {
   "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
-  "appId": "com.etiennelescot.openscreen",
+  "appId": "com.openscreenstudio.app",
   "asar": true,
-  "productName": "Openscreen",
+  "productName": "OpenScreen Studio",
   // There is deliberately no `electronVersion` here. electron-builder needs an EXACT
   // version because it downloads the binaries for one release, and it takes that from
   // package.json's `electron` devDependency, which is pinned without a caret for this
@@ -38,8 +38,8 @@
   "publish": [
     {
       "provider": "github",
-      "owner": "getopenscreen",
-      "repo": "openscreen"
+      "owner": "a916791360",
+      "repo": "openscreen-studio-app"
     }
   ],
   // Fails the build when compositor_view.node is older than the crates/ Rust sources. Plain
@@ -175,6 +175,27 @@
     {
       "from": "public/fonts",
       "to": "fonts"
+    },
+    {
+      "from": "studio",
+      "to": "studio",
+      "filter": [
+        "**/*",
+        "!.venv/**",
+        "!.venv_tts/**",
+        "!output/**",
+        "!uploads/**",
+        "!**/__pycache__/**",
+        "!llm_config.json",
+        "!pronunciation_custom.json",
+        "!custom_voice/voices.json",
+        "!custom_voice/*.wav",
+        "!*.log"
+      ]
+    },
+    {
+      "from": "studio_runtime",
+      "to": "studio_runtime"
     }
   ],
 
@@ -205,7 +226,7 @@
     "target": [
       {
         "target": "dmg",
-        "arch": ["x64", "arm64"]
+        "arch": ["arm64"]
       }
     ],
     "icon": "icons/icons/mac/icon.icns",

@@ -1,0 +1,10 @@
+[
+	{
+		"id": "my_voice",
+		"name": "你的名字 (专属原声)",
+		"role": "产品经理 / 业务专家",
+		"tag": "F5-TTS · 专属音色",
+		"ref_audio": "my_recording.wav",
+		"ref_text": "录音中所朗读的完整准确文字内容。"
+	}
+]

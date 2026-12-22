@@ -141,3 +141,16 @@ workbench/fixtures/
 /aur_ci.pub
 /aur_known_hosts
 tmp_handoff.md
+
+# OpenScreen Studio sidecar runtime & local user state (never commit secrets or binaries)
+/studio_runtime/
+/studio/.venv/
+/studio/.venv_tts/
+/studio/output/
+/studio/uploads/
+/studio/__pycache__/
+/studio/llm_config.json
+/studio/pronunciation_custom.json
+/studio/custom_voice/voices.json
+/studio/custom_voice/*.wav
+/studio/*.log

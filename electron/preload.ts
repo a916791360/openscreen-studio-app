@@ -704,6 +704,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			return () => ipcRenderer.removeListener("stt:status", listener);
 		},
 	},
+	studio: {
+		ensureRunning: () => ipcRenderer.invoke("studio:ensure-running"),
+		getStatus: () => ipcRenderer.invoke("studio:get-status"),
+		saveHandoff: (payload: {
+			document: unknown;
+			projectTitle?: string | null;
+			exportedVideoPath?: string | null;
+		}) => ipcRenderer.invoke("studio:save-handoff", payload),
+		stop: () => ipcRenderer.invoke("studio:stop"),
+	},
 	// --- CLI mode (hidden runner windows; see electron/cli/) ---
 	cliGetRequest: (): Promise<import("../src/lib/cliContracts").CliRequest> => {
 		return ipcRenderer.invoke("cli-get-request");

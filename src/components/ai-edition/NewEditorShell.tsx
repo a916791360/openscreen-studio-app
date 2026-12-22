@@ -59,6 +59,7 @@ import { nativeBridgeClient } from "@/native";
 import type { AiEditionProjectSummary, AiEditionRecordingsDisposal } from "@/native/contracts";
 import { resolveVisibleClips } from "@/native/sceneDescription";
 import { useNativePlaybackSync } from "@/native/useNativePlaybackSync";
+import { type StudioHandoffTarget, StudioOverlay } from "../studio/StudioOverlay";
 import { ExportDialog } from "./ExportDialog";
 import { importProjectFile } from "./importProjectFile";
 import { insertionsEnabled } from "./insertionsEnabled";
@@ -300,6 +301,36 @@ export function NewEditorShell() {
 	// mounted per trigger site.
 	const [editClipTarget, setEditClipTarget] = useState<AxcutClip | null>(null);
 	const [exportOpen, setExportOpen] = useState(false);
+	const [studioOpen, setStudioOpen] = useState(false);
+	const [studioTarget, setStudioTarget] = useState<StudioHandoffTarget | null>(null);
+	const studioNonceRef = useRef(0);
+
+	const openStudioWithHandoff = useCallback(
+		async (exportedVideoPath?: string) => {
+			studioNonceRef.current += 1;
+			const nonce = studioNonceRef.current;
+			let handoffPath: string | null = null;
+			if (document && window.electronAPI?.studio?.saveHandoff) {
+				const saved = await window.electronAPI.studio.saveHandoff({
+					document,
+					projectTitle: document.project?.title ?? null,
+					exportedVideoPath: exportedVideoPath ?? null,
+				});
+				if (saved?.ok && saved.handoffPath) {
+					handoffPath = saved.handoffPath;
+				}
+			}
+			setStudioTarget({
+				videoPath: exportedVideoPath ?? null,
+				handoffPath,
+				isExported: Boolean(exportedVideoPath),
+				nonce,
+			});
+			setExportOpen(false);
+			setStudioOpen(true);
+		},
+		[document],
+	);
 	const [unsavedPrompt, setUnsavedPrompt] = useState<{
 		action: "close" | "new" | "open" | "record";
 		resolve: (choice: UnsavedChoice) => void;
@@ -1762,6 +1793,7 @@ export function NewEditorShell() {
 					checkForUpdates: handleCheckForUpdates,
 					undo: runUndo,
 					redo: runRedo,
+					openStudio: () => void openStudioWithHandoff(),
 				}}
 			/>
 
@@ -1986,7 +2018,13 @@ export function NewEditorShell() {
 				action={unsavedPrompt?.action ?? "new"}
 				onChoose={handleConfirmUnsaved}
 			/>
-			<ExportDialog open={exportOpen} onClose={() => setExportOpen(false)} document={document} />
+			<ExportDialog
+				open={exportOpen}
+				onClose={() => setExportOpen(false)}
+				document={document}
+				onSendToStudio={(videoPath) => void openStudioWithHandoff(videoPath)}
+			/>
+			<StudioOverlay open={studioOpen} target={studioTarget} onClose={() => setStudioOpen(false)} />
 			<AddAudioLayerDialog
 				open={voiceoverFlow !== null}
 				maxDurationSec={voiceoverFlow?.maxDurationSec ?? 0}

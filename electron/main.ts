@@ -74,6 +74,7 @@ import { setDisplaySleepBlocked } from "./recording/displaySleepBlocker";
 import { RecordingsDirManager } from "./recording/recordingsDirManager";
 import { offersStarPrompt, REPO_URL, storeReviewUrl } from "./star-prompt";
 import { registerSttIpc, shutdownStt } from "./stt";
+import { registerStudioIpc, shutdownStudio } from "./studioSidecar";
 import { checkLatestRelease } from "./update-checker";
 import {
 	doNotTrack,
@@ -1308,6 +1309,10 @@ app.on("before-quit", (event) => {
 		.catch((error) => {
 			console.error("[stt] Failed to stop whisper helper during app quit:", error);
 		})
+		.then(() => shutdownStudio())
+		.catch((error) => {
+			console.error("[studio] Failed to stop studio sidecar during app quit:", error);
+		})
 		// Chat history is written asynchronously. Flushing after the helper stops also
 		// catches a reply that landed meanwhile; a turn still running is not waited for.
 		.then(flushChatPersistence)
@@ -1587,6 +1592,9 @@ appReady?.then(async () => {
 
 	// Native STT (whisper.cpp + forced alignment) — single instance per app.
 	registerSttIpc(ipcMain);
+
+	// Integrated OpenScreen Studio Python sidecar (voiceover / bilingual dock / polyphones).
+	registerStudioIpc(ipcMain);
 
 	await loadAndRegisterGlobalShortcut(showMainWindow);
 

@@ -571,6 +571,16 @@ interface Window {
 				callback: (event: import("./stt/transcriptionContract").SttStatusEvent) => void,
 			) => () => void;
 		};
+		studio: {
+			ensureRunning: () => Promise<import("./studioSidecar").StudioEnsureResult>;
+			getStatus: () => Promise<import("./studioSidecar").StudioStatus>;
+			saveHandoff: (payload: {
+				document: unknown;
+				projectTitle?: string | null;
+				exportedVideoPath?: string | null;
+			}) => Promise<{ ok: boolean; handoffPath?: string; error?: string }>;
+			stop: () => Promise<{ ok: boolean }>;
+		};
 		// CLI mode (hidden runner windows; see electron/cli/)
 		cliGetRequest: () => Promise<import("../src/lib/cliContracts").CliRequest>;
 		cliProgress: (progress: import("../src/lib/cliContracts").CliProgressEvent) => void;

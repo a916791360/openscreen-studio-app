@@ -1,0 +1,5 @@
+# OpenScreen Studio 核心基础依赖 (内置于桌面一体版 studio_runtime，开箱即用)
+# 专属声音克隆扩展（F5-TTS，约 2.5GB+）请参见 requirements-voice.txt，按需独立安装
+edge-tts>=6.1.12
+pypinyin>=0.51.0
+Pillow>=10.0.0
