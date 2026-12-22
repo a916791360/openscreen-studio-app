@@ -671,7 +671,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px;">
           <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary); white-space: nowrap;">解说音色与语速</span>
           <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
-            <button type="button" class="btn btn-sm" onclick="openVoiceExtModal()" title="安装或关联本地 F5-TTS 克隆引擎，管理专属克隆音色">管理克隆音色</button>
+            <button type="button" class="btn btn-sm" id="btn-open-voice-ext" onclick="openVoiceExtModal()" title="安装或关联本地 F5-TTS 克隆引擎，管理专属克隆音色">管理克隆音色</button>
             <span class="tag mono" id="speed-meter">4.3 字/秒</span>
           </div>
         </div>
@@ -1037,7 +1037,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
   <!-- V4.0 Voice Cloning Extension & Custom Voices Modal -->
   <div id="voice-ext-modal" style="position: fixed; inset: 0; background: var(--backdrop-modal); backdrop-filter: blur(5px); display: none; z-index: 1030; align-items: center; justify-content: center; padding: 20px;">
     <div class="card" role="dialog" aria-modal="true" aria-labelledby="voice-ext-title" style="width: 680px; max-width: 100%; max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 48px rgba(0,0,0,0.32); border: 1px solid var(--border-default);">
-      <div class="card-header" style="padding: 12px 16px;">
+      <div class="card-header" style="padding: 12px 16px; flex-shrink: 0;">
         <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
           <span id="voice-ext-title" style="font-weight: 700; font-size: 13px; color: var(--text-primary); white-space: nowrap;">声音克隆扩展</span>
           <span id="voice-ext-header-badge" class="tag mono">检测中</span>
@@ -1046,7 +1046,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       </div>
 
       <!-- Segmented Tabs -->
-      <div style="display: flex; gap: 4px; padding: 12px 16px 0; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface);">
+      <div style="display: flex; gap: 4px; padding: 12px 16px 0; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface); flex-shrink: 0;">
         <button type="button" id="vext-tab-voices" class="btn btn-sm" onclick="switchVoiceExtTab('voices')" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 2px solid var(--color-accent); background: var(--bg-well); color: var(--text-primary); font-weight: 600;">我的音色</button>
         <button type="button" id="vext-tab-engine" class="btn btn-sm" onclick="switchVoiceExtTab('engine')" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-secondary);">扩展引擎</button>
       </div>
@@ -1085,12 +1085,19 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
                 <input type="text" id="vext-role-input" placeholder="例如：产品讲师 · 1:1 复刻" style="width: 100%; min-height: 32px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
               </div>
             </div>
-            <div style="display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; flex-direction: column; gap: 6px;">
               <label style="font-size: 11.5px; color: var(--text-secondary);">参考音频（建议 5~15 秒干净单人说话，自动转为 24kHz 单声道 WAV）</label>
-              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                <button type="button" class="btn btn-sm" onclick="document.getElementById('vext-audio-file').click()">选择音频文件</button>
+              <div id="vext-audio-dropzone"
+                   role="button"
+                   tabindex="0"
+                   onclick="document.getElementById('vext-audio-file').click()"
+                   onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();document.getElementById('vext-audio-file').click();}"
+                   style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px dashed var(--border-default); border-radius: var(--r-control); background: var(--bg-surface); cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease;">
+                <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;">
+                  <span class="btn btn-sm" style="pointer-events: none;">选择音频文件</span>
+                  <span id="vext-audio-picked-info" class="mono" style="font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">拖拽文件到此处，或点击选择（wav / mp3 / m4a / flac，≤ 20 MB）</span>
+                </div>
                 <input type="file" id="vext-audio-file" accept=".wav,.mp3,.m4a,.ogg,.flac,.webm,.aac" style="display: none;" onchange="handleVoiceAudioPick(this.files)">
-                <span id="vext-audio-picked-info" class="mono" style="font-size: 11.5px; color: var(--text-muted);">未选择文件（支持 wav / mp3 / m4a / flac，≤ 20 MB）</span>
               </div>
             </div>
             <div style="display: flex; flex-direction: column; gap: 4px;">
@@ -1126,7 +1133,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <div id="vext-progress-wrap" style="display: none; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 14px 16px; flex-direction: column; gap: 10px;">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px;">
               <span id="vext-progress-label" style="font-weight: 600; color: var(--text-primary);">准备安装…</span>
-              <span id="vext-progress-step-tag" class="tag mono tag-active">1/3</span>
+              <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+                <span style="font-size: 11px; color: var(--text-muted);">可关闭弹窗，后台继续</span>
+                <span id="vext-progress-step-tag" class="tag mono tag-active">1/3</span>
+              </div>
             </div>
             <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;">
               <div id="vext-step-venv" style="height: 4px; border-radius: var(--r-tag); background: var(--border-default);"></div>
@@ -1157,7 +1167,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="card-header" style="border-top: 1px solid var(--border-subtle); border-bottom: none; border-radius: 0; padding: 12px 16px; justify-content: flex-end; gap: 8px;">
+      <div class="card-header" style="border-top: 1px solid var(--border-subtle); border-bottom: none; border-radius: 0; padding: 12px 16px; justify-content: flex-end; gap: 8px; flex-shrink: 0;">
         <button type="button" class="btn" onclick="closeVoiceExtModal()">关闭</button>
       </div>
     </div>
@@ -1370,7 +1380,9 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         pathEl.title = st.pythonPath || st.managedVenvDir || '';
       }
 
+      const openExtBtn = document.getElementById('btn-open-voice-ext');
       if (st.installing) {
+        if (openExtBtn) openExtBtn.textContent = '管理克隆音色（安装中）';
         if (headBadge) { headBadge.textContent = '安装中'; headBadge.className = 'tag mono tag-active'; }
         if (pill) { pill.textContent = '安装中'; pill.className = 'tag mono tag-active'; }
         if (hint) hint.style.display = 'none';
@@ -1381,6 +1393,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (remBtn) remBtn.style.display = 'none';
         setVoiceProgressStep(st.step || 'venv');
       } else if (st.installed) {
+        if (openExtBtn) openExtBtn.textContent = '管理克隆音色';
         const badgeText = st.device ? `已就绪 · ${devLabel}` : '已就绪';
         if (headBadge) { headBadge.textContent = badgeText; headBadge.className = 'tag mono tag-active'; }
         if (pill) { pill.textContent = badgeText; pill.className = 'tag mono tag-active'; }
@@ -1391,6 +1404,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (unlinkBtn) unlinkBtn.style.display = st.source === 'linked' ? 'inline-flex' : 'none';
         if (remBtn) remBtn.style.display = st.sizeBytes > 0 ? 'inline-flex' : 'none';
       } else {
+        if (openExtBtn) openExtBtn.textContent = '管理克隆音色';
         if (headBadge) { headBadge.textContent = '未安装'; headBadge.className = 'tag mono'; }
         if (pill) { pill.textContent = '未安装'; pill.className = 'tag mono'; }
         if (hint) hint.style.display = 'flex';
@@ -1493,6 +1507,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     function openVoiceExtModal(defaultTab) {
       document.getElementById('voice-ext-modal').style.display = 'flex';
       _voiceDeleteConfirmId = null;
+      setupVoiceAudioDropzone();
       switchVoiceExtTab(defaultTab || 'voices');
       loadCustomVoicesList();
       refreshVoiceExtStatus();
@@ -1506,13 +1521,53 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       const info = document.getElementById('vext-audio-picked-info');
       if (!files || !files.length) return;
       const f = files[0];
+      const extOk = /\.(wav|mp3|m4a|ogg|flac|webm|aac)$/i.test(f.name || '');
+      if (!extOk) {
+        _voiceAudioPicked = null;
+        if (info) info.textContent = '格式不支持，请拖入 wav / mp3 / m4a / flac / ogg / webm / aac';
+        showVoiceExtFeedback('不支持该文件格式，请选择或拖入常见音频文件。', 'error');
+        return;
+      }
       if (f.size > 20 * 1024 * 1024) {
         _voiceAudioPicked = null;
         if (info) info.textContent = '文件超过 20 MB，请换更短的片段';
         return;
       }
       _voiceAudioPicked = f;
-      if (info) info.textContent = `${f.name} (${formatBytesHuman(f.size)})`;
+      showVoiceExtFeedback('');
+      if (info) {
+        info.textContent = `${f.name} (${formatBytesHuman(f.size)})`;
+        info.style.color = 'var(--text-primary)';
+      }
+    }
+
+    function setupVoiceAudioDropzone() {
+      const dz = document.getElementById('vext-audio-dropzone');
+      if (!dz || dz.dataset.bound === '1') return;
+      dz.dataset.bound = '1';
+      const setActive = (on) => {
+        dz.style.borderColor = on ? 'var(--color-accent)' : 'var(--border-default)';
+        dz.style.background = on ? 'var(--color-accent-subtle)' : 'var(--bg-surface)';
+      };
+      ['dragenter', 'dragover'].forEach((evtName) => {
+        dz.addEventListener(evtName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setActive(true);
+        });
+      });
+      ['dragleave', 'drop'].forEach((evtName) => {
+        dz.addEventListener(evtName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (evtName === 'dragleave' && dz.contains(e.relatedTarget)) return;
+          setActive(false);
+        });
+      });
+      dz.addEventListener('drop', (e) => {
+        const files = e.dataTransfer && e.dataTransfer.files;
+        if (files && files.length > 0) handleVoiceAudioPick(files);
+      });
     }
 
     function fileToBase64(file) {
@@ -1558,7 +1613,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         document.getElementById('vext-reftext-input').value = '';
         document.getElementById('vext-audio-file').value = '';
         _voiceAudioPicked = null;
-        document.getElementById('vext-audio-picked-info').textContent = '未选择文件（支持 wav / mp3 / m4a / flac，≤ 20 MB）';
+        document.getElementById('vext-audio-picked-info').textContent = '拖拽文件到此处，或点击选择（wav / mp3 / m4a / flac，≤ 20 MB）';
+        document.getElementById('vext-audio-picked-info').style.color = 'var(--text-muted)';
         showVoiceExtFeedback(`已添加音色「${name}」，已同步到主界面音色列表。`, 'success');
         await loadCustomVoicesList();
         await loadVoices();
@@ -1605,6 +1661,12 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       if (logBox) logBox.textContent = '';
       showVoiceExtFeedback('');
       setVoiceProgressStep('venv', '正在创建独立 Python 环境…');
+      const openExtBtn = document.getElementById('btn-open-voice-ext');
+      const headBadge = document.getElementById('voice-ext-header-badge');
+      const pill = document.getElementById('vext-status-pill');
+      if (openExtBtn) openExtBtn.textContent = '管理克隆音色（安装中）';
+      if (headBadge) { headBadge.textContent = '安装中'; headBadge.className = 'tag mono tag-active'; }
+      if (pill) { pill.textContent = '安装中'; pill.className = 'tag mono tag-active'; }
       document.getElementById('vext-install-btn').style.display = 'none';
       document.getElementById('vext-cancel-btn').style.display = 'inline-flex';
       const res = await callHostVoiceExt('install', { useMirror });
@@ -2254,9 +2316,17 @@ ${p.hint || ''}
     // 拖拽支持
     function setupDragDrop() {
       const overlay = document.getElementById('drop-overlay');
+      const isVoiceModalOpen = () => {
+        const m = document.getElementById('voice-ext-modal');
+        return Boolean(m && m.style.display === 'flex');
+      };
 
       window.addEventListener('dragover', (e) => {
         e.preventDefault();
+        if (isVoiceModalOpen()) {
+          overlay.style.display = 'none';
+          return;
+        }
         overlay.style.display = 'flex';
       });
       window.addEventListener('dragleave', (e) => {
@@ -2265,6 +2335,7 @@ ${p.hint || ''}
       window.addEventListener('drop', (e) => {
         e.preventDefault();
         overlay.style.display = 'none';
+        if (isVoiceModalOpen()) return;
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           uploadLocalFile(e.dataTransfer.files[0]);
         }
