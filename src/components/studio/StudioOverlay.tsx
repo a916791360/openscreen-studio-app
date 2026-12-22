@@ -44,7 +44,7 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			setBaseUrl(res.url);
 			setInitialSrc((prev) => {
 				if (prev) return prev;
-				const params = new URLSearchParams({ embedded: "1" });
+				const params = new URLSearchParams({ embedded: "1", desktopBar: "1", theme });
 				if (target?.videoPath) params.set("video", target.videoPath);
 				if (target?.handoffPath) params.set("handoff", target.handoffPath);
 				lastSentNonceRef.current = target?.nonce ?? -1;
@@ -55,7 +55,7 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			setError(err instanceof Error ? err.message : String(err));
 			setLoading(false);
 		}
-	}, [target]);
+	}, [target, theme]);
 
 	useEffect(() => {
 		if (!open) return;
@@ -114,6 +114,13 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 		return () => window.removeEventListener("keydown", onKey);
 	}, [open, initialSrc, error, onClose]);
 
+	const syncThemeToFrame = useCallback(() => {
+		iframeRef.current?.contentWindow?.postMessage(
+			{ type: "openscreen-studio:set-theme", theme },
+			"*",
+		);
+	}, [theme]);
+
 	// Keep iframe mounted once loaded so switching back and forth preserves scripts/audio state
 	if (!open && !initialSrc) return null;
 
@@ -123,17 +130,19 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			role="dialog"
 			aria-label="OpenScreen Studio AI 配音与字幕"
 		>
+			<div className={styles.titlebar}>
+				<button type="button" className={styles.backBtn} onClick={onClose}>
+					<ArrowLeft size={14} />
+					<span>返回编辑器</span>
+				</button>
+				<span className={styles.sep} aria-hidden />
+				<span className={styles.brandText}>AI 配音与字幕工作台</span>
+			</div>
 			{loading && !initialSrc ? (
 				<div className={styles.stateScreen}>
 					<Loader2 size={24} className="animate-spin" />
 					<p className={styles.stateTitle}>正在启动 AI 配音与字幕工作台…</p>
 					<p className={styles.stateDesc}>首次启动需要加载本地引擎，大约 1~2 秒。</p>
-					<div className={styles.actions}>
-						<button type="button" className={styles.btn} onClick={onClose}>
-							<ArrowLeft size={14} />
-							返回编辑器
-						</button>
-					</div>
 				</div>
 			) : error && !initialSrc ? (
 				<div className={styles.stateScreen}>
@@ -158,6 +167,7 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 				<iframe
 					ref={iframeRef}
 					src={initialSrc}
+					onLoad={syncThemeToFrame}
 					title="OpenScreen Studio AI 配音与字幕"
 					className={styles.frame}
 					allow="clipboard-read; clipboard-write"

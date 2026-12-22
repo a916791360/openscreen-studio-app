@@ -967,6 +967,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
     const _urlParams = new URLSearchParams(window.location.search);
     const IS_EMBEDDED_DESKTOP = _urlParams.get('embedded') === '1';
+    const HAS_DESKTOP_BAR = _urlParams.get('desktopBar') === '1';
 
     function returnToDesktopEditor() {
       if (window.parent && window.parent !== window) {
@@ -1010,7 +1011,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       initBilingualPrefs();
       setupDragDrop();
       setupBlurBoxDrawing();
-      if (IS_EMBEDDED_DESKTOP) {
+      if (IS_EMBEDDED_DESKTOP && !HAS_DESKTOP_BAR) {
         const backBtn = document.getElementById('btn-back-to-editor');
         if (backBtn) backBtn.style.display = 'inline-flex';
       }
@@ -1569,8 +1570,11 @@ ${p.hint || ''}
     }
 
     function initTheme() {
-      let saved = 'dark';
-      try { saved = localStorage.getItem('studio_theme') || 'dark'; } catch (e) {}
+      const paramTheme = _urlParams.get('theme');
+      let saved = (paramTheme === 'dark' || paramTheme === 'light') ? paramTheme : 'dark';
+      if (paramTheme !== 'dark' && paramTheme !== 'light') {
+        try { saved = localStorage.getItem('studio_theme') || 'dark'; } catch (e) {}
+      }
       document.documentElement.setAttribute('data-theme', saved);
       updateThemeBtn(saved);
     }
