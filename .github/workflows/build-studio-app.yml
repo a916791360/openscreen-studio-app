@@ -8,6 +8,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: build-studio-app-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -39,8 +43,11 @@ jobs:
       - name: Stage whisper-stt binaries from upstream
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: getopenscreen/openscreen
-        run: bash scripts/stage-whisper-stt.sh darwin-arm64
+        run: |
+          mkdir -p electron/native/bin/darwin-arm64
+          gh run download 48903003717 --repo getopenscreen/openscreen --name whisper-stt-darwin-arm64 --dir electron/native/bin/darwin-arm64
+          find electron/native/bin/darwin-arm64 -maxdepth 2 -type f -name "whisper-stt-server" -exec chmod +x {} \;
+          ls -la electron/native/bin/darwin-arm64
 
       - name: Build Vite + Electron
         run: npx tsc && npx vite build
@@ -170,8 +177,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: getopenscreen/openscreen
-        run: bash scripts/stage-whisper-stt.sh win32-x64
+        run: |
+          mkdir -p electron/native/bin/win32-x64
+          gh run download 48903003717 --repo getopenscreen/openscreen --name whisper-stt-win32-x64 --dir electron/native/bin/win32-x64
+          ls -la electron/native/bin/win32-x64
 
       - name: Build Windows installer
         run: npm run build:win -- --publish never
