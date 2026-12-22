@@ -202,19 +202,6 @@ export function EditorTopBar({
 					</button>
 				</Tooltip>
 			) : null}
-			{actions.openStudio ? (
-				<Tooltip content="AI 配音、双语字幕与独立字幕槽">
-					<button
-						type="button"
-						className={styles.studioBtn}
-						aria-label="AI 配音与字幕"
-						onClick={actions.openStudio}
-					>
-						<Mic size={14} />
-						<span className={styles.studioLabel}>AI 配音</span>
-					</button>
-				</Tooltip>
-			) : null}
 			<button
 				type="button"
 				className={styles.exportBtn}
@@ -225,6 +212,19 @@ export function EditorTopBar({
 				<Download size={15} />
 				<span className={styles.exportLabel}>{t("topbar.export")}</span>
 			</button>
+			{actions.openStudio ? (
+				<Tooltip content="AI 配音、双语字幕与独立字幕槽">
+					<button
+						type="button"
+						className={styles.studioBtn}
+						aria-label="前往配音工作台"
+						onClick={actions.openStudio}
+					>
+						<Mic size={14} />
+						<span className={styles.studioLabel}>前往配音工作台</span>
+					</button>
+				</Tooltip>
+			) : null}
 		</header>
 	);
 }
