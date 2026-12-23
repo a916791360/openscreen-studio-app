@@ -908,6 +908,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
       --border-subtle: #1c2029;
       --border-default: #252a35;
+      --border-tag: #2c3342;
       --border-focus: #10b981;
 
       --card-shadow: 0 0 0 1px #252a35, 0 1px 2px rgba(0, 0, 0, 0.40), 0 4px 12px -4px rgba(0, 0, 0, 0.50);
@@ -931,10 +932,14 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       --font-display: "Geist", system-ui, -apple-system, "PingFang SC", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
       --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
 
+      /* Nested-radius rhythm mirrored 1:1 from OpenScreen Editor (design-tokens.css + radii.css) */
+      --r-panel: 16px;
       --r-card: 12px;
-      --r-control: 8px;
-      --r-tag: 4px;
+      --r-control: 10px;
+      --r-tile: 8px;
+      --r-pill: 9999px;
       --r-round: 50%;
+      --seg-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
       --backdrop-modal: rgba(10, 13, 18, 0.72);
       --backdrop-picker: rgba(10, 13, 18, 0.86);
       --bg-overlay: rgba(10, 13, 18, 0.88);
@@ -955,6 +960,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
       --border-subtle: #e6eaef;
       --border-default: #cbd5e1;
+      --border-tag: #e2e8f0;
       --border-focus: #10b981;
 
       --card-shadow: 0 0 0 1px #e2e8f0, 0 1px 2px rgba(15, 23, 42, 0.03), 0 2px 8px -2px rgba(15, 23, 42, 0.05);
@@ -975,12 +981,14 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       --color-danger: #dc2626;
       --color-danger-subtle: rgba(220, 38, 38, 0.10);
 
+      --seg-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
       --backdrop-modal: rgba(15, 23, 42, 0.42);
       --backdrop-picker: rgba(15, 23, 42, 0.72);
       --bg-overlay: rgba(234, 238, 243, 0.92);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { overflow-x: clip; }
     body {
       background-color: var(--bg-base);
       background-image: var(--bg-grad);
@@ -993,9 +1001,9 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     }
     .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: var(--r-tag); }
+    ::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: var(--r-pill); }
 
-    :is(button, a, input, select, textarea, summary, .voice-card, .media-lib-card, .storyboard-phase-card):focus-visible {
+    :is(button, a, input, select, textarea, summary, .seg-tab, .voice-card, .media-lib-card, .storyboard-phase-card, .phase-storyboard-block):focus-visible {
       outline: 2px solid var(--color-accent);
       outline-offset: 2px;
     }
@@ -1056,8 +1064,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       cursor: not-allowed;
     }
     .btn-sm {
-      min-height: 28px;
-      padding: 0 10px;
+      min-height: 30px;
+      padding: 0 11px;
       font-size: 11.5px;
     }
     .btn-primary {
@@ -1083,10 +1091,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       border-color: var(--color-accent);
     }
 
-    /* Concentric Surface Cards */
+    /* Concentric Surface Cards (16px outer panel matching Editor .inspector / .recPanel) */
     .card {
       background: var(--bg-surface);
-      border-radius: var(--r-card);
+      border-radius: var(--r-panel);
       box-shadow: var(--card-shadow);
       position: relative;
     }
@@ -1098,26 +1106,60 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      border-top-left-radius: var(--r-card);
-      border-top-right-radius: var(--r-card);
+      border-top-left-radius: var(--r-panel);
+      border-top-right-radius: var(--r-panel);
     }
 
-    /* Tags & Pills */
+    /* Segmented Tabs (12px track + 9px active segment matching Editor .paneTabs) */
+    .seg-tabs {
+      display: inline-flex;
+      gap: 2px;
+      padding: 3px;
+      background: var(--bg-surface-raised);
+      border-radius: var(--r-card);
+    }
+    .seg-tab {
+      min-height: 30px;
+      padding: 0 16px;
+      border: 0;
+      background: transparent;
+      border-radius: calc(var(--r-card) - 3px);
+      font: 500 12.5px/1 var(--font-display);
+      color: var(--text-muted);
+      cursor: pointer;
+      transition-property: background-color, color, box-shadow;
+      transition-duration: 120ms;
+      transition-timing-function: ease-out;
+    }
+    .seg-tab:hover:not(.active) {
+      color: var(--text-primary);
+    }
+    .seg-tab.active {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-weight: 600;
+      box-shadow: var(--seg-shadow);
+    }
+
+    /* Tags & Pills (full pill matching Editor .chip / --radius-pill) */
     .tag {
       font-family: var(--font-mono);
       font-size: 10.5px;
       line-height: 1.2;
       font-variant-numeric: tabular-nums;
-      padding: 3px 7px;
-      border-radius: var(--r-tag);
+      padding: 3px 9px;
+      border-radius: var(--r-pill);
       background: var(--bg-surface-raised);
       color: var(--text-secondary);
-      border: 1px solid var(--border-subtle);
+      border: 1px solid var(--border-tag);
       display: inline-flex;
       align-items: center;
       gap: 4px;
       white-space: nowrap;
       flex-shrink: 0;
+    }
+    .storyboard-phase-card .tag:not(.tag-active) {
+      background: var(--bg-surface);
     }
     .tag-active {
       background: var(--color-accent-subtle);
@@ -1126,10 +1168,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       font-weight: 600;
     }
 
-    /* Interactive Voice Card */
+    /* Interactive Voice Card (12px nested card matching Editor .mediaCard) */
     .voice-card {
-      padding: 10px 12px;
-      border-radius: var(--r-control);
+      padding: 11px 13px;
+      border-radius: var(--r-card);
       cursor: pointer;
       border: 1px solid var(--border-subtle);
       background: var(--bg-surface-raised);
@@ -1362,12 +1404,12 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <div style="display: flex; align-items: center; gap: 8px;">
             <button class="btn btn-sm" onclick="openPronunciationModal()" title="V3.5 多音字智能纠偏引擎：内置 130+ 教程高频多音词，支持自定义读音且不改字幕原文">
               <span>🗣️ 多音字纠偏</span>
-              <span id="pron-count-pill" class="tag mono tag-active" style="font-size: 10px; padding: 2px 6px;">130+</span>
+              <span id="pron-count-pill" class="tag mono tag-active" style="font-size: 10px; padding: 2px 7px;">130+</span>
             </button>
             <button class="btn btn-sm" onclick="openLlmModal()" title="绑定大模型并控制提示词风格与限制">
               <svg class="icon" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
               <span>模型与提示词设置</span>
-              <span id="llm-status-pill" class="tag mono" style="font-size: 10px; padding: 2px 6px;">读取中...</span>
+              <span id="llm-status-pill" class="tag mono" style="font-size: 10px; padding: 2px 7px;">读取中...</span>
             </button>
           </div>
         </div>
@@ -1375,7 +1417,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         <!-- Script Editor -->
         <div style="padding: 16px; flex: 1; display: flex; flex-direction: column; gap: 16px;">
           <!-- Storyboard & Narration Linkage Monitor Bar -->
-          <div id="storyboard-sync-monitor" style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px; display: none;">
+          <div id="storyboard-sync-monitor" style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 12px 14px; display: none;">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px;">
               <span class="mono" style="font-size: 11.5px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
                 <span>分镜音画同步状态</span>
@@ -1389,11 +1431,11 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
           <textarea id="script-textarea" 
                     placeholder="在此输入本段视频的操作要点草稿或步骤总结...&#10;例如：在左侧进入工单管理，点击新建工单，输入报修设备与故障现象，指定派发给张工并提交...&#10;&#10;输入后点击上方「智能拟合分镜文案」，系统将根据当前视频的运镜节奏与物理时长，自动生成音画严密卡点的分段解说词。"
-                    style="flex: 1; min-height: 280px; width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); border-radius: var(--r-control); padding: 14px 16px; font-size: 13px; line-height: 1.75; color: var(--text-primary); resize: vertical; outline: none; font-family: var(--font-display);"
+                    style="flex: 1; min-height: 280px; width: 100%; background: var(--bg-well); border: 1px solid var(--border-default); border-radius: var(--r-card); padding: 14px 16px; font-size: 13px; line-height: 1.75; color: var(--text-primary); resize: vertical; outline: none; font-family: var(--font-display);"
                     oninput="handleScriptInput()"></textarea>
 
           <!-- Timeline Budget Monitor Bar -->
-          <div style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-header); border-radius: var(--r-control); border: 1px solid var(--border-subtle); flex-wrap: wrap; gap: 12px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-header); border-radius: var(--r-card); border: 1px solid var(--border-subtle); flex-wrap: wrap; gap: 12px;">
             <div style="display: flex; gap: 16px; font-size: 11.5px;" class="mono">
               <span id="char-count-text">字数: 0 字</span>
               <span id="speech-sec-text">朗读预估: 0.0s</span>
@@ -1441,11 +1483,11 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
 
         <!-- Master Synthesis Deck -->
-        <div style="padding: 16px; border-top: 1px solid var(--border-subtle); background: var(--bg-header); border-bottom-left-radius: var(--r-card); border-bottom-right-radius: var(--r-card); display: flex; flex-direction: column; gap: 10px;">
+        <div style="padding: 16px; border-top: 1px solid var(--border-subtle); background: var(--bg-header); border-bottom-left-radius: var(--r-panel); border-bottom-right-radius: var(--r-panel); display: flex; flex-direction: column; gap: 10px;">
           <button id="render-master-btn" class="btn btn-primary" style="width: 100%; min-height: 40px; font-size: 13px;" onclick="startMasterSynthesis()">
             导出成片 (渲染视频 + AI配音 + 同步字幕)
           </button>
-          <div id="render-progress-panel" style="display: none; flex-direction: column; gap: 8px; padding: 12px 14px; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control);">
+          <div id="render-progress-panel" style="display: none; flex-direction: column; gap: 8px; padding: 12px 14px; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-card);">
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px;">
               <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
                 <svg class="icon spin" viewBox="0 0 24 24" style="width: 13px; height: 13px; color: var(--color-accent);"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-dasharray="31.4 31.4"/></svg>
@@ -1456,7 +1498,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
                 <button type="button" id="render-cancel-btn" class="btn btn-sm" style="color: var(--color-danger);" onclick="cancelMasterSynthesis()">取消渲染</button>
               </div>
             </div>
-            <div style="width: 100%; height: 4px; background: var(--border-default); border-radius: var(--r-tag); overflow: hidden;">
+            <div style="width: 100%; height: 4px; background: var(--border-default); border-radius: var(--r-pill); overflow: hidden;">
               <div id="render-progress-fill" style="width: 6%; height: 100%; background: var(--color-accent); transition: width 260ms ease-out;"></div>
             </div>
           </div>
@@ -1477,7 +1519,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             <a id="btn-dl-video" href="#" download class="btn btn-sm btn-primary">下载成片 (MP4)</a>
           </div>
         </div>
-        <video id="final-playback-monitor" controls style="width: 100%; max-height: 340px; background: #000; border-radius: var(--r-control); outline: none;"></video>
+        <video id="final-playback-monitor" controls style="width: 100%; max-height: 340px; background: #000; border-radius: var(--r-card); outline: none;"></video>
 
         <!-- V3.2 Export Sync Self-Check Report & Verification Grid -->
         <div id="sync-check-report" style="display: none; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-subtle);">
@@ -1488,7 +1530,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <div id="sync-check-warnings" style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;"></div>
           <div id="sync-check-grid-wrap" style="display: none;">
             <a id="sync-check-grid-link" href="#" target="_blank" title="点击新窗口查看大图核验每一帧字幕">
-              <img id="sync-check-grid-img" src="" alt="分镜卡点自检九宫格" style="width: 100%; border-radius: var(--r-control); border: 1px solid var(--border-default); cursor: zoom-in;">
+              <img id="sync-check-grid-img" src="" alt="分镜卡点自检九宫格" style="width: 100%; border-radius: var(--r-card); border: 1px solid var(--border-default); cursor: zoom-in;">
             </a>
           </div>
         </div>
@@ -1514,7 +1556,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       <div style="padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;">
         
         <!-- Section 1: Provider & Credentials -->
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 12px 14px;">
           <div style="font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;">
             <span>1. 模型服务商与 API Key</span>
             <span class="mono" style="font-size: 10px; color: var(--text-muted);">兼容标准 OpenAI 协议</span>
@@ -1563,7 +1605,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
 
         <!-- Section 2: System Role & Master Prompt -->
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 12px 14px;">
           <div style="font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 6px;">
             2. 系统人设与主提示词 (System Directive)
           </div>
@@ -1571,7 +1613,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
 
         <!-- Section 3: Style Directives & Constraints -->
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 12px 14px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
             <span style="font-weight: 600; font-size: 12px; color: var(--text-primary);">3. 文案风格与润色限制控制 (Style & Constraints)</span>
             <span style="font-size: 10px; color: var(--text-muted);">点击快捷注入规则</span>
@@ -1579,12 +1621,12 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
           <!-- Quick Tag Pills -->
           <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">
-            <button class="btn btn-sm" type="button" onclick="appendStyleTag('口语自然流利，像同事在身边指引讲解')" style="font-size: 10px; padding: 2px 8px;">自然口语化</button>
-            <button class="btn btn-sm" type="button" onclick="appendStyleTag('步骤明确清晰，避免歧义，小白也能看懂')" style="font-size: 10px; padding: 2px 8px;">清晰易懂</button>
-            <button class="btn btn-sm" type="button" onclick="appendStyleTag('剔除大话套话，聚焦干练操作步骤')" style="font-size: 10px; padding: 2px 8px;">干练紧凑</button>
-            <button class="btn btn-sm" type="button" onclick="appendStyleTag('用词规范标准，适合企业交付与培训')" style="font-size: 10px; padding: 2px 8px;">商务规范</button>
-            <button class="btn btn-sm" type="button" onclick="appendStyleTag('100% 严格依照真实操作，严禁虚构未提及的功能')" style="font-size: 10px; padding: 2px 8px;">严禁虚构</button>
-            <button class="btn btn-sm" type="button" onclick="appendStyleTag('去掉机械生硬的播音腔与公文腔调')" style="font-size: 10px; padding: 2px 8px;">去播音腔</button>
+            <button class="btn btn-sm" type="button" onclick="appendStyleTag('口语自然流利，像同事在身边指引讲解')" style="min-height: 26px; font-size: 10.5px; padding: 0 10px; border-radius: var(--r-pill);">自然口语化</button>
+            <button class="btn btn-sm" type="button" onclick="appendStyleTag('步骤明确清晰，避免歧义，小白也能看懂')" style="min-height: 26px; font-size: 10.5px; padding: 0 10px; border-radius: var(--r-pill);">清晰易懂</button>
+            <button class="btn btn-sm" type="button" onclick="appendStyleTag('剔除大话套话，聚焦干练操作步骤')" style="min-height: 26px; font-size: 10.5px; padding: 0 10px; border-radius: var(--r-pill);">干练紧凑</button>
+            <button class="btn btn-sm" type="button" onclick="appendStyleTag('用词规范标准，适合企业交付与培训')" style="min-height: 26px; font-size: 10.5px; padding: 0 10px; border-radius: var(--r-pill);">商务规范</button>
+            <button class="btn btn-sm" type="button" onclick="appendStyleTag('100% 严格依照真实操作，严禁虚构未提及的功能')" style="min-height: 26px; font-size: 10.5px; padding: 0 10px; border-radius: var(--r-pill);">严禁虚构</button>
+            <button class="btn btn-sm" type="button" onclick="appendStyleTag('去掉机械生硬的播音腔与公文腔调')" style="min-height: 26px; font-size: 10.5px; padding: 0 10px; border-radius: var(--r-pill);">去播音腔</button>
           </div>
 
           <textarea id="llm-style-prompt" style="width: 100%; min-height: 88px; background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 10px 12px; font-size: 12px; line-height: 1.5; outline: none; resize: vertical;"></textarea>
@@ -1621,7 +1663,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             <!-- Existing blur zones preview on current frame -->
             <div id="blur-modal-existing-layer" style="position: absolute; inset: 0; pointer-events: none;"></div>
             <!-- Active selection box: pure borderless frosted-glass Gaussian blur preview -->
-            <div id="blur-modal-active-box" style="display: none; position: absolute; border: none; border-radius: var(--r-tag); background: rgba(255, 255, 255, 0.04); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); box-shadow: 0 0 12px rgba(0, 0, 0, 0.14); pointer-events: none;"></div>
+            <div id="blur-modal-active-box" style="display: none; position: absolute; border: none; border-radius: var(--r-tile); background: rgba(255, 255, 255, 0.04); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); box-shadow: 0 0 12px rgba(0, 0, 0, 0.14); pointer-events: none;"></div>
           </div>
         </div>
       </div>
@@ -1663,12 +1705,12 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         <button class="btn btn-sm" onclick="closePronunciationModal()" style="padding: 2px 8px; font-size: 12px;">✕</button>
       </div>
       <div style="padding: 14px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;">
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px; font-size: 11px; color: var(--text-secondary); line-height: 1.6;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 12px 14px; font-size: 11px; color: var(--text-secondary); line-height: 1.6;">
           <b>原理说明：</b>仅矫正配音发声，<b>画面字幕 100% 保持您的原始正确汉字</b>。已内置解决 <code>弹窗(tán)</code>、<code>大都是/都是(dōu)</code>、<code>微调/调优(tiáo)</code>、<code>时长/很长(cháng)</code>、<code>重跑/重做/重置(chóng)</code>、<code>一行/多行(háng)</code>、<code>切换/切回(qiē)</code> 等 130+ 软件讲解高频多音词。
         </div>
 
         <!-- Custom Rules Editor -->
-        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
+        <div style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 12px 14px;">
           <div style="font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;">
             自定义发音纠偏（支持写「带调拼音」如 <code>tan2 chuang1</code> 或「同音字」如 <code>谈窗</code>）
           </div>
@@ -1681,7 +1723,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
 
         <!-- Builtin Preview -->
-        <details style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 12px 14px;">
+        <details style="background: var(--bg-header); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 12px 14px;">
           <summary style="cursor: pointer; font-weight: 600; font-size: 12px; color: var(--text-primary); user-select: none;">
             查看内置软件教程多音字词库（已自动拦截 rjieba 错切词）
           </summary>
@@ -1705,20 +1747,22 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         <button type="button" class="btn btn-sm" onclick="closeVoiceExtModal()" aria-label="关闭">✕</button>
       </div>
 
-      <!-- Segmented Tabs -->
-      <div style="display: flex; gap: 4px; padding: 12px 16px 0; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface); flex-shrink: 0;">
-        <button type="button" id="vext-tab-voices" class="btn btn-sm" onclick="switchVoiceExtTab('voices')" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 2px solid var(--color-accent); background: var(--bg-well); color: var(--text-primary); font-weight: 600;">我的音色</button>
-        <button type="button" id="vext-tab-engine" class="btn btn-sm" onclick="switchVoiceExtTab('engine')" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-secondary);">扩展引擎</button>
+      <!-- Segmented Tabs (mirrored 1:1 from Editor .paneTabs) -->
+      <div style="padding: 12px 16px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface); flex-shrink: 0;">
+        <div class="seg-tabs" role="tablist">
+          <button type="button" role="tab" aria-selected="true" id="vext-tab-voices" class="seg-tab active" onclick="switchVoiceExtTab('voices')">我的音色</button>
+          <button type="button" role="tab" aria-selected="false" id="vext-tab-engine" class="seg-tab" onclick="switchVoiceExtTab('engine')">扩展引擎</button>
+        </div>
       </div>
 
       <!-- Modal Body -->
       <div style="padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; flex: 1; min-height: 0;">
         <!-- Inline feedback banner -->
-        <div id="vext-feedback" style="display: none; padding: 10px 12px; border-radius: var(--r-control); font-size: 12px; line-height: 1.5; border: 1px solid var(--border-subtle);"></div>
+        <div id="vext-feedback" style="display: none; padding: 10px 12px; border-radius: var(--r-card); font-size: 12px; line-height: 1.5; border: 1px solid var(--border-subtle);"></div>
 
         <!-- TAB 1: My Custom Voices -->
         <div id="vext-panel-voices" style="display: flex; flex-direction: column; gap: 16px;">
-          <div id="vext-engine-hint" style="display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-radius: var(--r-control); background: var(--color-warning-subtle); border: 1px solid var(--border-subtle); font-size: 12px; color: var(--text-secondary);">
+          <div id="vext-engine-hint" style="display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-radius: var(--r-card); background: var(--color-warning-subtle); border: 1px solid var(--border-subtle); font-size: 12px; color: var(--text-secondary);">
             <span>当前尚未就绪本地克隆引擎（PyTorch + F5-TTS），添加后的音色需先配置引擎才可试听和合成。</span>
             <button type="button" class="btn btn-sm" onclick="switchVoiceExtTab('engine')">去配置引擎</button>
           </div>
@@ -1736,7 +1780,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           </div>
 
           <!-- Add / Edit custom voice form -->
-          <div style="background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 16px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 16px; display: flex; flex-direction: column; gap: 12px;">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
               <span id="vext-form-title" style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">新增克隆音色</span>
               <span id="vext-edit-badge" class="tag mono tag-active" style="display: none;">编辑中</span>
@@ -1759,7 +1803,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
                    tabindex="0"
                    onclick="document.getElementById('vext-audio-file').click()"
                    onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();document.getElementById('vext-audio-file').click();}"
-                   style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px dashed var(--border-default); border-radius: var(--r-control); background: var(--bg-surface); cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease;">
+                   style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px dashed var(--border-default); border-radius: var(--r-card); background: var(--bg-surface); cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease;">
                 <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;">
                   <span class="btn btn-sm" style="pointer-events: none;">选择音频文件</span>
                   <span id="vext-audio-picked-info" class="mono" style="font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">拖拽文件到此处，或点击选择（wav / mp3 / m4a / flac，≤ 20 MB）</span>
@@ -1780,7 +1824,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
         <!-- TAB 2: Extension Engine -->
         <div id="vext-panel-engine" style="display: none; flex-direction: column; gap: 16px;">
-          <div style="background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 16px; display: flex; flex-direction: column; gap: 10px;">
+          <div style="background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 16px; display: flex; flex-direction: column; gap: 10px;">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
               <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">本地推理引擎状态</span>
               <span id="vext-status-pill" class="tag mono">检测中</span>
@@ -1798,7 +1842,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           </div>
 
           <!-- Progress steps -->
-          <div id="vext-progress-wrap" style="display: none; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 14px 16px; flex-direction: column; gap: 10px;">
+          <div id="vext-progress-wrap" style="display: none; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 14px 16px; flex-direction: column; gap: 10px;">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px;">
               <span id="vext-progress-label" style="font-weight: 600; color: var(--text-primary);">准备安装…</span>
               <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
@@ -1807,9 +1851,9 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
               </div>
             </div>
             <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;">
-              <div id="vext-step-venv" style="height: 4px; border-radius: var(--r-tag); background: var(--border-default);"></div>
-              <div id="vext-step-deps" style="height: 4px; border-radius: var(--r-tag); background: var(--border-default);"></div>
-              <div id="vext-step-verify" style="height: 4px; border-radius: var(--r-tag); background: var(--border-default);"></div>
+              <div id="vext-step-venv" style="height: 4px; border-radius: var(--r-pill); background: var(--border-default);"></div>
+              <div id="vext-step-deps" style="height: 4px; border-radius: var(--r-pill); background: var(--border-default);"></div>
+              <div id="vext-step-verify" style="height: 4px; border-radius: var(--r-pill); background: var(--border-default);"></div>
             </div>
             <pre id="vext-log-box" class="mono" style="max-height: 150px; overflow: auto; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--r-control); padding: 10px 12px; font-size: 11px; line-height: 1.5; color: var(--text-secondary); white-space: pre-wrap; word-break: break-all;"></pre>
           </div>
@@ -2052,14 +2096,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       document.getElementById('vext-panel-engine').style.display = isVoices ? 'none' : 'flex';
       const tv = document.getElementById('vext-tab-voices');
       const te = document.getElementById('vext-tab-engine');
-      tv.style.borderBottomColor = isVoices ? 'var(--color-accent)' : 'transparent';
-      tv.style.background = isVoices ? 'var(--bg-well)' : 'transparent';
-      tv.style.color = isVoices ? 'var(--text-primary)' : 'var(--text-secondary)';
-      tv.style.fontWeight = isVoices ? '600' : '500';
-      te.style.borderBottomColor = !isVoices ? 'var(--color-accent)' : 'transparent';
-      te.style.background = !isVoices ? 'var(--bg-well)' : 'transparent';
-      te.style.color = !isVoices ? 'var(--text-primary)' : 'var(--text-secondary)';
-      te.style.fontWeight = !isVoices ? '600' : '500';
+      tv.classList.toggle('active', isVoices);
+      tv.setAttribute('aria-selected', String(isVoices));
+      te.classList.toggle('active', !isVoices);
+      te.setAttribute('aria-selected', String(!isVoices));
       showVoiceExtFeedback('');
     }
 
@@ -2219,7 +2259,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       const list = document.getElementById('vext-custom-list');
       if (!list) return;
       if (_voiceCustomItems.length === 0) {
-        list.innerHTML = '<div style="padding: 16px; border: 1px dashed var(--border-default); border-radius: var(--r-control); text-align: center; font-size: 12px; color: var(--text-muted);">还没有添加克隆音色。在下方上传一段 5~15 秒的干净人声即可创建。</div>';
+        list.innerHTML = '<div style="padding: 16px; border: 1px dashed var(--border-default); border-radius: var(--r-card); text-align: center; font-size: 12px; color: var(--text-muted);">还没有添加克隆音色。在下方上传一段 5~15 秒的干净人声即可创建。</div>';
         return;
       }
       list.innerHTML = _voiceCustomItems.map(v => {
@@ -2252,7 +2292,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
         const rowBorder = isEditing ? 'var(--color-accent)' : 'var(--border-subtle)';
         return `
-          <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; background: var(--bg-well); border: 1px solid ${rowBorder}; border-radius: var(--r-control);">
+          <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; background: var(--bg-well); border: 1px solid ${rowBorder}; border-radius: var(--r-card);">
             <div style="min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px;">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                 <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">${escapeHtml(v.name)}</span>
@@ -2757,7 +2797,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       }
       if (bBox) {
         bBox.innerHTML = builtinPronList.map(it =>
-          `<span style="font-size:10px;padding:2px 7px;border-radius:var(--r-tag);background:var(--bg-well);border:1px solid var(--border-subtle);color:var(--text-secondary);">${escapeHtml(it.word)} <b style="color:var(--color-accent-text);">${escapeHtml(it.pinyin)}</b></span>`
+          `<span style="font-size:10px;padding:3px 9px;border-radius:var(--r-pill);background:var(--bg-well);border:1px solid var(--border-subtle);color:var(--text-secondary);">${escapeHtml(it.word)} <b style="color:var(--color-accent-text);">${escapeHtml(it.pinyin)}</b></span>`
         ).join('');
       }
       updatePronPill();
@@ -2839,7 +2879,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         const titleTxt = escapeHtml(`分镜 P${pIdxNum} [${pStartNum}s~${pEndNum}s] ${p.label || ''}\n${p.hint || ''}\n预算 ${p.char_budget || '--'} 字 (点击跳转)`);
         return `
           <div class="phase-storyboard-block mono" data-index="${pIdxNum}"
-               style="flex: ${dur}; min-width: 48px; background: ${bg}; border: 1px solid ${border}; border-radius: var(--r-tag); padding: 3px 6px; font-size: 9.5px; display: flex; flex-direction: column; justify-content: center; align-items: center; cursor: pointer; transition: transform 120ms ease, box-shadow 120ms ease; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;"
+               style="flex: ${dur}; min-width: 52px; background: ${bg}; border: 1px solid ${border}; border-radius: var(--r-tile); padding: 4px 8px; font-size: 9.5px; display: flex; flex-direction: column; justify-content: center; align-items: center; cursor: pointer; transition: transform 120ms ease, box-shadow 120ms ease; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;"
                onclick="seekToPhase(${pIdxNum}, ${pStartNum})" title="${titleTxt}">
             <span style="font-weight: 600; color: ${isZoom ? 'var(--color-accent-text)' : 'var(--text-primary)'}; pointer-events: none;">P${pIdxNum} ${pStartNum}s</span>
             <span style="font-size: 8.5px; color: var(--text-muted); pointer-events: none;">${labelFirst}</span>
@@ -3108,8 +3148,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         .map((b, i) => ({ ...b, idx: i + 1 }))
         .filter(b => cur >= b.start && cur <= b.end)
         .map(b => `
-          <div style="position:absolute;left:${b.x*100}%;top:${b.y*100}%;width:${b.w*100}%;height:${b.h*100}%;border:none;border-radius:var(--r-tag);background:rgba(255,255,255,0.03);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 10px rgba(0,0,0,0.12);">
-            <span class="mono" style="position:absolute;top:-16px;left:0;background:rgba(15,23,42,0.75);color:#fff;font-size:9px;padding:1px 4px;border-radius:var(--r-tag);">#${b.idx} (${b.start}~${b.end}s)</span>
+          <div style="position:absolute;left:${b.x*100}%;top:${b.y*100}%;width:${b.w*100}%;height:${b.h*100}%;border:none;border-radius:var(--r-tile);background:rgba(255,255,255,0.03);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 10px rgba(0,0,0,0.12);">
+            <span class="mono" style="position:absolute;top:-16px;left:0;background:rgba(15,23,42,0.75);color:#fff;font-size:9px;padding:1px 6px;border-radius:var(--r-pill);">#${b.idx} (${b.start}~${b.end}s)</span>
           </div>
         `).join('');
     }
@@ -3159,8 +3199,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       box.innerHTML = privacyBlurs.map((b, i) => `
         <div class="mono" style="display: flex; align-items: center; gap: 6px; font-size: 10.5px; background: var(--bg-well); padding: 6px 10px; border-radius: var(--r-control); border: 1px solid var(--border-subtle); flex-wrap: wrap;">
           <span style="color: var(--color-warning); font-weight: 700;">#${i+1}</span>
-          <span>起</span><input type="number" step="0.5" value="${b.start}" onchange="updateBlurRule(${i},'start',this.value)" style="width:52px;min-height:24px;background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary);border-radius:var(--r-tag);padding:0 4px;font-size:10.5px;">
-          <span>止</span><input type="number" step="0.5" value="${b.end}" onchange="updateBlurRule(${i},'end',this.value)" style="width:52px;min-height:24px;background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary);border-radius:var(--r-tag);padding:0 4px;font-size:10.5px;">
+          <span>起</span><input type="number" step="0.5" value="${b.start}" onchange="updateBlurRule(${i},'start',this.value)" style="width:52px;min-height:24px;background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary);border-radius:var(--r-tile);padding:0 6px;font-size:10.5px;">
+          <span>止</span><input type="number" step="0.5" value="${b.end}" onchange="updateBlurRule(${i},'end',this.value)" style="width:52px;min-height:24px;background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary);border-radius:var(--r-tile);padding:0 6px;font-size:10.5px;">
           <span style="color:var(--text-muted);">区域(${Math.round(b.x*100)}%,${Math.round(b.y*100)}% · ${Math.round(b.w*100)}×${Math.round(b.h*100)}%)</span>
           <button class="btn btn-sm" onclick="removeBlurRule(${i})" style="margin-left:auto;padding:1px 5px;font-size:10px;color:var(--color-danger);">删</button>
         </div>
@@ -3198,7 +3238,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           const col = m.warn ? 'var(--color-warning)' : 'var(--text-secondary)';
           const bg = m.warn ? 'var(--color-warning-subtle)' : 'var(--bg-well)';
           const tip = m.warn ? `偏长(${m.speed}x)` : (m.waited_sec > 0.2 ? `等画面+${m.waited_sec}s` : '1.0x');
-          return `<span class="mono" style="font-size:10px;padding:2px 6px;border-radius:var(--r-tag);background:${bg};color:${col};border:1px solid var(--border-subtle);" title="${escapeHtml(m.sample_text || '')}">P${Number(m.phase) || 0} ${Number(m.actual_start) || 0}s · ${escapeHtml(tip)}</span>`;
+          return `<span class="mono" style="font-size:10px;padding:3px 9px;border-radius:var(--r-pill);background:${bg};color:${col};border:1px solid var(--border-subtle);" title="${escapeHtml(m.sample_text || '')}">P${Number(m.phase) || 0} ${Number(m.actual_start) || 0}s · ${escapeHtml(tip)}</span>`;
         }).join('');
       }
       if (gridWrap && gridImg && gridLink) {
@@ -3405,8 +3445,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       rack.innerHTML = voicesList.map(v => {
         const safeId = escapeHtml(v.id);
         const badgeHtml = v.type === 'custom'
-          ? '<span class="tag mono" style="font-size: 9.5px; padding: 2px 6px; background: var(--color-accent); color: var(--color-accent-on); border-color: var(--color-accent); border-radius: var(--r-tag); font-weight: 600;">私有克隆</span>'
-          : (v.lang === 'en' ? '<span class="tag mono tag-active" style="font-size: 9.5px; padding: 2px 6px;">EN</span>' : '');
+          ? '<span class="tag mono" style="font-size: 9.5px; padding: 2px 7px; background: var(--color-accent); color: var(--color-accent-on); border-color: var(--color-accent); font-weight: 600;">私有克隆</span>'
+          : (v.lang === 'en' ? '<span class="tag mono tag-active" style="font-size: 9.5px; padding: 2px 7px;">EN</span>' : '');
         return `
         <div class="voice-card ${v.id === activeVoice ? 'active' : ''}"
              onclick="selectVoice('${safeId}')" data-voice="${safeId}">
@@ -3549,13 +3589,13 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     function _renderMediaCard(item, idx) {
       const isAct = (item.path === activeVideoPath);
       const typeTag = item.isExported
-        ? '<span class="tag tag-active" style="font-size: 9px; padding: 1px 5px; flex-shrink: 0;">运镜成片</span>'
+        ? '<span class="tag tag-active" style="font-size: 9.5px; padding: 2px 7px; flex-shrink: 0;">运镜成片</span>'
         : (item.category === 'uploaded'
-            ? '<span class="tag" style="font-size: 9px; padding: 1px 5px; flex-shrink: 0;">外部导入</span>'
-            : '<span class="tag" style="font-size: 9px; padding: 1px 5px; flex-shrink: 0;">原始底稿</span>');
+            ? '<span class="tag" style="font-size: 9.5px; padding: 2px 7px; flex-shrink: 0;">外部导入</span>'
+            : '<span class="tag" style="font-size: 9.5px; padding: 2px 7px; flex-shrink: 0;">原始底稿</span>');
       const timeStr = item.createdAt ? `${escapeHtml(item.createdAt)} · ` : '';
       return `
-        <div class="media-lib-card" data-idx="${idx}" style="padding: 10px 12px; margin-bottom: 8px; border-radius: var(--r-control); cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px; border: 1px solid ${isAct ? 'var(--color-accent)' : 'var(--border-subtle)'}; background: ${isAct ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)'}; transition: transform 120ms ease-out, border-color 120ms ease-out;"
+        <div class="media-lib-card" data-idx="${idx}" style="padding: 11px 14px; margin-bottom: 8px; border-radius: var(--r-card); cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px; border: 1px solid ${isAct ? 'var(--color-accent)' : 'var(--border-subtle)'}; background: ${isAct ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)'}; transition: transform 120ms ease-out, border-color 120ms ease-out;"
              onclick="selectVideoByIdx(${idx})">
           <div style="overflow: hidden; flex: 1; min-width: 0;">
             <div style="display: flex; align-items: center; gap: 6px;">
@@ -3785,7 +3825,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             
             const marker = document.createElement('div');
             marker.className = 'beat-marker beat-zoom';
-            marker.style.cssText = `position: absolute; left: ${leftPct}%; width: ${widthPct}%; top: 4px; bottom: 4px; background: var(--color-accent-subtle); border: 1px solid var(--color-accent); border-radius: var(--r-tag); cursor: pointer; z-index: 4;`;
+            marker.style.cssText = `position: absolute; left: ${leftPct}%; width: ${widthPct}%; top: 4px; bottom: 4px; background: var(--color-accent-subtle); border: 1px solid var(--color-accent); border-radius: var(--r-tile); cursor: pointer; z-index: 4;`;
             marker.title = `镜头特写: ${b.start}s ~ ${endSec}s (点击跳转)`;
             marker.onclick = (e) => {
               e.stopPropagation();
@@ -3795,7 +3835,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           } else {
             const marker = document.createElement('div');
             marker.className = 'beat-marker beat-click';
-            marker.style.cssText = `position: absolute; left: ${leftPct}%; width: 4px; top: 3px; bottom: 3px; background: var(--color-warning); border-radius: var(--r-tag); cursor: pointer; z-index: 5; transform: translateX(-50%); box-shadow: 0 0 4px rgba(251,191,36,0.6);`;
+            marker.style.cssText = `position: absolute; left: ${leftPct}%; width: 4px; top: 3px; bottom: 3px; background: var(--color-warning); border-radius: var(--r-pill); cursor: pointer; z-index: 5; transform: translateX(-50%); box-shadow: 0 0 4px rgba(251,191,36,0.6);`;
             marker.title = `鼠标交互: ${b.start}s (点击跳转)`;
             marker.onclick = (e) => {
               e.stopPropagation();
@@ -3818,7 +3858,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (chips) {
           if (beats.length > 0) {
             chips.innerHTML = beats.map((b, i) => `
-              <button class="btn btn-sm mono" style="min-height: 26px; padding: 0 8px; font-size: 10.5px; border-radius: var(--r-tag); white-space: nowrap; background: var(--bg-surface-raised); border-color: var(--border-subtle);"
+              <button class="btn btn-sm mono" style="min-height: 26px; padding: 0 10px; font-size: 10.5px; border-radius: var(--r-pill); white-space: nowrap; background: var(--bg-surface-raised); border-color: var(--border-subtle);"
                       onclick="seekTo(${b.start})" title="${b.type === 'zoom' ? `特写镜头 (${b.start}s~${b.end||''}s)` : `鼠标点击 (${b.start}s)`}">
                 ${b.start}s ${b.type === 'zoom' ? '特写' : '点击'}
               </button>
@@ -3921,7 +3961,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
         return `
           <div class="storyboard-phase-card mono" data-index="${p.index}"
-               style="padding: 8px 10px; border: 1px solid ${borderColor}; background: ${bg}; cursor: pointer; border-radius: var(--r-control); display: flex; flex-direction: column; gap: 4px; min-width: 0; transition: transform 120ms ease, border-color 120ms ease;"
+               style="padding: 9px 11px; border: 1px solid ${borderColor}; background: ${bg}; cursor: pointer; border-radius: var(--r-control); display: flex; flex-direction: column; gap: 4px; min-width: 0; transition: transform 120ms ease, border-color 120ms ease;"
                onclick="seekToPhase(${p.index}, ${p.start})"
                title="分镜 P${p.index} [${p.start}s~${p.end}s]
 ${p.hint}
@@ -3931,7 +3971,7 @@ ${p.hint}
               <span style="font-weight: 700; font-size: 10.5px; color: var(--text-primary); border-bottom: 1px dashed var(--border-default); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
                     title="点击微调该分镜开口秒数（合成时将严格硬锚定至该时间点）"
                     onclick="event.stopPropagation(); editPhaseStartTime(${idx})">P${p.index} · ${p.start}s ✎</span>
-              <span class="${statusClass}" style="font-size: 9.5px; padding: 2px 5px; white-space: nowrap; flex-shrink: 0;">${statusText}</span>
+              <span class="${statusClass}" style="font-size: 9.5px; padding: 2px 7px; white-space: nowrap; flex-shrink: 0;">${statusText}</span>
             </div>
             <div style="font-size: 10px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
               ${p.label}
@@ -4041,7 +4081,7 @@ ${p.hint}
         statusBadge.style.background = "var(--color-success-subtle)";
         statusBadge.style.color = "var(--color-success)";
       } else if (delta > 4.0) {
-        deltaEl.innerHTML = `时间偏差: +${delta.toFixed(1)}s (偏长) <button class="btn btn-sm" type="button" onclick="triggerSmartTrim()" style="min-height: 24px; padding: 0 8px; font-size: 10.5px; margin-left: 6px; background: var(--color-danger); color: #fff; border: none; border-radius: var(--r-control); cursor: pointer;">一键裁剪</button>`;
+        deltaEl.innerHTML = `时间偏差: +${delta.toFixed(1)}s (偏长) <button class="btn btn-sm" type="button" onclick="triggerSmartTrim()" style="min-height: 24px; padding: 0 9px; font-size: 10.5px; margin-left: 6px; background: var(--color-danger); color: #fff; border: none; border-radius: var(--r-pill); cursor: pointer;">一键裁剪</button>`;
         deltaEl.style.color = "var(--color-danger)";
         statusBadge.className = "tag";
         statusBadge.innerHTML = `超时 ${Math.round(delta)}s`;
