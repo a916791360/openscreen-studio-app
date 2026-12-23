@@ -1868,6 +1868,12 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     const IS_EMBEDDED_DESKTOP = _urlParams.get('embedded') === '1';
     const HAS_DESKTOP_BAR = _urlParams.get('desktopBar') === '1';
     const _STUDIO_TOKEN = (_urlParams.get('token') || '').trim();
+    function withStudioToken(url) {
+      if (!url || !_STUDIO_TOKEN) return url;
+      const s = String(url);
+      if (!s.startsWith('/media') || /[?&]token=/.test(s)) return s;
+      return s + (s.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(_STUDIO_TOKEN);
+    }
     if (_STUDIO_TOKEN) {
       try {
         const cleanParams = new URLSearchParams(window.location.search);
@@ -1957,16 +1963,20 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         const subHeader = document.getElementById('studio-sub-header');
         if (subHeader) subHeader.style.display = 'none';
       }
-      await loadLlmConfig();
-      await loadVoices();
       const paramVideo = _urlParams.get('video') || '';
       const paramHandoff = _urlParams.get('handoff') || '';
+      const initTasks = [
+        loadLlmConfig(),
+        loadVoices(),
+        fetchHistoryProjects(),
+        loadPronunciationDict(),
+      ];
       if (paramVideo) {
-        await loadDesktopHandoff(paramVideo, paramHandoff, true);
+        initTasks.push(loadDesktopHandoff(paramVideo, paramHandoff, true).then(() => fetchRecordings()));
+      } else {
+        initTasks.push(fetchRecordings());
       }
-      await fetchRecordings();
-      await fetchHistoryProjects();
-      await loadPronunciationDict();
+      await Promise.all(initTasks);
     }
 
     // ============ V4.0 声音克隆扩展管理 ============
@@ -2593,7 +2603,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           audioUrl = data.url;
         }
         if (reqId !== _modalPreviewReqId) return;
-        const audio = new Audio(audioUrl);
+        const audio = new Audio(withStudioToken(audioUrl));
         _modalPreviewAudio = audio;
         audio.onended = () => {
           if (reqId !== _modalPreviewReqId) return;
@@ -2890,11 +2900,12 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         const badge = document.getElementById('result-filename-badge');
         if (deck && player) {
           deck.style.display = 'block';
-          player.src = proj.finalVideoUrl;
+          const authFinalUrl = withStudioToken(proj.finalVideoUrl);
+          player.src = authFinalUrl;
           if (badge) badge.innerText = (proj.videoName || '历史项目') + ' (历史回载)';
-          document.getElementById('btn-dl-video').href = proj.finalVideoUrl;
-          document.getElementById('btn-dl-mp3').href = proj.audioUrl || '#';
-          document.getElementById('btn-dl-srt').href = proj.srtUrl || '#';
+          document.getElementById('btn-dl-video').href = authFinalUrl;
+          document.getElementById('btn-dl-mp3').href = proj.audioUrl ? withStudioToken(proj.audioUrl) : '#';
+          document.getElementById('btn-dl-srt').href = proj.srtUrl ? withStudioToken(proj.srtUrl) : '#';
           renderSyncCheckReport(proj.phaseMetrics || [], proj.gridUrl || '');
         }
       }
@@ -3192,9 +3203,10 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       }
       if (gridWrap && gridImg && gridLink) {
         if (gridUrl) {
+          const authGridUrl = withStudioToken(gridUrl);
           gridWrap.style.display = 'block';
-          gridImg.src = gridUrl;
-          gridLink.href = gridUrl;
+          gridImg.src = authGridUrl;
+          gridLink.href = authGridUrl;
         } else {
           gridWrap.style.display = 'none';
         }
@@ -3493,7 +3505,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (reqId !== _previewReqId) return;
         if (!res.ok || !data.url) throw new Error(data.error || `未获取到试听音频 (HTTP ${res.status})`);
 
-        const audio = new Audio(data.url);
+        const audio = new Audio(withStudioToken(data.url));
         _activeAudio = audio;
 
         audio.onended = () => {
@@ -3650,7 +3662,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       });
 
       const player = document.getElementById('stage-player');
-      player.src = '/media?path=' + encodeURIComponent(path);
+      player.src = withStudioToken('/media?path=' + encodeURIComponent(path));
 
       player.ontimeupdate = () => {
         const cur = formatTime(player.currentTime);
@@ -4358,8 +4370,12 @@ ${p.hint}
         const badge = document.getElementById('result-filename-badge');
         const biBadge = document.getElementById('result-bilingual-badge');
 
+        const authVideoUrl = withStudioToken(data.videoUrl);
+        const authAudioUrl = withStudioToken(data.audioUrl);
+        const authSrtUrl = withStudioToken(data.srtUrl);
+
         deck.style.display = 'block';
-        player.src = data.videoUrl;
+        player.src = authVideoUrl;
         badge.innerText = data.encoder ? `${data.videoName} · ${data.encoder}` : data.videoName;
 
         if (biBadge) {
@@ -4382,10 +4398,10 @@ ${p.hint}
           }
         }
 
-        document.getElementById('btn-dl-video').href = data.videoUrl;
+        document.getElementById('btn-dl-video').href = authVideoUrl;
         document.getElementById('btn-dl-video').download = data.videoName;
-        document.getElementById('btn-dl-mp3').href = data.audioUrl;
-        document.getElementById('btn-dl-srt').href = data.srtUrl;
+        document.getElementById('btn-dl-mp3').href = authAudioUrl;
+        document.getElementById('btn-dl-srt').href = authSrtUrl;
 
         renderSyncCheckReport(data.phaseMetrics || [], data.gridUrl || '');
         fetchHistoryProjects();
