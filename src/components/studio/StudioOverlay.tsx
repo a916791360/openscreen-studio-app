@@ -36,6 +36,27 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 	const [historyItems, setHistoryItems] = useState<StudioHistoryOption[]>([]);
 	const [selectedHistory, setSelectedHistory] = useState("");
 	const lastSentNonceRef = useRef<number>(-1);
+	const iframeLoadedRef = useRef<boolean>(false);
+
+	const targetOrigin = (() => {
+		if (!baseUrl) return null;
+		try {
+			return new URL(baseUrl).origin;
+		} catch {
+			return null;
+		}
+	})();
+
+	const postToFrame = useCallback(
+		(payload: Record<string, unknown>) => {
+			if (!targetOrigin) return false;
+			const win = iframeRef.current?.contentWindow;
+			if (!win) return false;
+			win.postMessage(payload, targetOrigin);
+			return true;
+		},
+		[targetOrigin],
+	);
 
 	// Observe the root data-theme attribute because EditorTopBar calls its own useTheme() instance.
 	useEffect(() => {
@@ -79,8 +100,10 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 					}
 				}
 				const params = new URLSearchParams({ embedded: "1", desktopBar: "1", theme: activeTheme });
+				if (res.token) params.set("token", res.token);
 				if (target?.videoPath) params.set("video", target.videoPath);
 				if (target?.handoffPath) params.set("handoff", target.handoffPath);
+				iframeLoadedRef.current = false;
 				lastSentNonceRef.current = target?.nonce ?? -1;
 				return `${res.url}/?${params.toString()}`;
 			});
@@ -94,11 +117,8 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 	useEffect(() => {
 		if (!open) {
 			// Pause hidden video/audio playback inside Studio iframe to free hardware decoders
-			if (initialSrc) {
-				iframeRef.current?.contentWindow?.postMessage(
-					{ type: "openscreen-studio:visibility", visible: false },
-					"*",
-				);
+			if (initialSrc && iframeLoadedRef.current) {
+				postToFrame({ type: "openscreen-studio:visibility", visible: false });
 			}
 			return;
 		}
@@ -119,48 +139,34 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			.catch(() => {
 				void startSidecar();
 			});
-	}, [open, baseUrl, initialSrc, startSidecar]);
+	}, [open, baseUrl, initialSrc, startSidecar, postToFrame]);
 
 	// Push new video/project handoffs seamlessly into the already-loaded Studio iframe
 	useEffect(() => {
-		if (!open || !baseUrl || !initialSrc || !target?.videoPath) return;
+		if (!open || !baseUrl || !initialSrc || !iframeLoadedRef.current || !target?.videoPath) return;
 		if (lastSentNonceRef.current === target.nonce) return;
-		const win = iframeRef.current?.contentWindow;
-		if (!win) return;
-		win.postMessage(
-			{
+		if (
+			postToFrame({
 				type: "openscreen-studio:load-handoff",
 				videoPath: target.videoPath,
 				handoffPath: target.handoffPath ?? "",
 				isExported: target.isExported !== false,
-			},
-			"*",
-		);
-		lastSentNonceRef.current = target.nonce;
-	}, [open, baseUrl, initialSrc, target]);
+			})
+		) {
+			lastSentNonceRef.current = target.nonce;
+		}
+	}, [open, baseUrl, initialSrc, target, postToFrame]);
 
 	// Sync light/dark theme to embedded Studio whenever Editor theme changes
 	useEffect(() => {
-		if (!initialSrc) return;
-		iframeRef.current?.contentWindow?.postMessage(
-			{ type: "openscreen-studio:set-theme", theme },
-			"*",
-		);
-	}, [initialSrc, theme]);
+		if (!initialSrc || !iframeLoadedRef.current) return;
+		postToFrame({ type: "openscreen-studio:set-theme", theme });
+	}, [initialSrc, theme, postToFrame]);
 
 	// Listen for messages from embedded Studio iframe (strictly scoped to live sidecar origin)
 	useEffect(() => {
-		const expectedOrigin = baseUrl
-			? (() => {
-					try {
-						return new URL(baseUrl).origin;
-					} catch {
-						return null;
-					}
-				})()
-			: null;
 		const onMessage = (event: MessageEvent) => {
-			if (expectedOrigin && event.origin !== expectedOrigin) return;
+			if (!targetOrigin || event.origin !== targetOrigin) return;
 			if (!event.data || typeof event.data !== "object") return;
 			const msg = event.data as {
 				type?: string;
@@ -184,10 +190,7 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			} else if (msg.type === "openscreen-studio:voice-ext-req" && msg.reqId && msg.action) {
 				const api = window.electronAPI?.studio;
 				const reply = (result: unknown) => {
-					iframeRef.current?.contentWindow?.postMessage(
-						{ type: "openscreen-studio:voice-ext-res", reqId: msg.reqId, result },
-						"*",
-					);
+					postToFrame({ type: "openscreen-studio:voice-ext-res", reqId: msg.reqId, result });
 				};
 				if (!api) {
 					reply({ ok: false, error: "当前非桌面客户端环境" });
@@ -228,19 +231,18 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 		};
 		window.addEventListener("message", onMessage);
 		return () => window.removeEventListener("message", onMessage);
-	}, [onClose, baseUrl]);
+	}, [onClose, targetOrigin, postToFrame]);
 
 	// Forward live voice-extension installation progress/logs from Electron main to Studio iframe
 	useEffect(() => {
 		const sub = window.electronAPI?.studio?.onVoiceExtEvent;
 		if (!sub) return;
 		return sub((evt) => {
-			iframeRef.current?.contentWindow?.postMessage(
-				{ type: "openscreen-studio:voice-ext-event", event: evt },
-				"*",
-			);
+			if (iframeLoadedRef.current) {
+				postToFrame({ type: "openscreen-studio:voice-ext-event", event: evt });
+			}
 		});
-	}, []);
+	}, [postToFrame]);
 
 	// Allow Escape to return when loading/error
 	useEffect(() => {
@@ -252,23 +254,34 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 		return () => window.removeEventListener("keydown", onKey);
 	}, [open, initialSrc, error, onClose]);
 
-	const syncThemeToFrame = useCallback(() => {
+	const handleFrameLoad = useCallback(() => {
+		iframeLoadedRef.current = true;
 		const activeTheme = readDocumentTheme();
 		setTheme(activeTheme);
-		iframeRef.current?.contentWindow?.postMessage(
-			{ type: "openscreen-studio:set-theme", theme: activeTheme },
-			"*",
-		);
-	}, []);
+		postToFrame({ type: "openscreen-studio:set-theme", theme: activeTheme });
+		// Flush any handoff that arrived while iframe was still booting
+		if (target?.videoPath && lastSentNonceRef.current !== target.nonce) {
+			if (
+				postToFrame({
+					type: "openscreen-studio:load-handoff",
+					videoPath: target.videoPath,
+					handoffPath: target.handoffPath ?? "",
+					isExported: target.isExported !== false,
+				})
+			) {
+				lastSentNonceRef.current = target.nonce;
+			}
+		}
+	}, [postToFrame, target]);
 
-	const handleHistorySelect = useCallback((idx: string) => {
-		setSelectedHistory(idx);
-		if (!idx) return;
-		iframeRef.current?.contentWindow?.postMessage(
-			{ type: "openscreen-studio:load-history", idx },
-			"*",
-		);
-	}, []);
+	const handleHistorySelect = useCallback(
+		(idx: string) => {
+			setSelectedHistory(idx);
+			if (!idx) return;
+			postToFrame({ type: "openscreen-studio:load-history", idx });
+		},
+		[postToFrame],
+	);
 
 	// Keep iframe mounted once loaded so switching back and forth preserves scripts/audio state
 	if (!open && !initialSrc) return null;
@@ -282,7 +295,6 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			<div className={styles.titlebar}>
 				<img src={logoMark} alt="" aria-hidden className={styles.logoMark} />
 				<span className={styles.brandText}>OpenScreen Studio</span>
-				<span className={styles.versionTag}>V4.0</span>
 				<span className={styles.sep} aria-hidden />
 				<button type="button" className={styles.backBtn} onClick={onClose}>
 					<ArrowLeft size={14} />
@@ -337,7 +349,7 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 				<iframe
 					ref={iframeRef}
 					src={initialSrc}
-					onLoad={syncThemeToFrame}
+					onLoad={handleFrameLoad}
 					title="OpenScreen Studio AI 配音与字幕"
 					className={styles.frame}
 					allow="clipboard-read; clipboard-write"

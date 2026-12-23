@@ -17,6 +17,7 @@ Anti-AI-slop design: 零塑料渐变 · 严格时间轴字数拟合 · 精密工
 import atexit
 import base64
 from collections import OrderedDict
+import hmac
 import json
 import os
 import queue
@@ -100,11 +101,22 @@ PORT = int(os.environ.get("PORT", 8765))
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("OPENSCREEN_STUDIO_DATA_DIR") or BASE_DIR)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-STUDIO_VERSION = "V4.0"
+STUDIO_VERSION = "4.0.0"
+STUDIO_AUTH_TOKEN = os.environ.get("OPENSCREEN_STUDIO_TOKEN", "").strip()
 REGISTERED_MEDIA_FILES = OrderedDict()
 REGISTERED_MEDIA_LOCK = threading.Lock()
 MAX_REGISTERED_MEDIA = 200
 MAX_JSON_BODY_BYTES = 32 * 1024 * 1024
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
+ALLOWED_VIDEO_UPLOAD_EXTS = {".mp4", ".mov", ".webm", ".mkv"}
+
+def _mask_api_key(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if len(s) >= 10:
+        return f"{s[:4]}••••{s[-4:]}"
+    return "••••"
 
 def register_media_file(raw_path: str):
     try:
@@ -212,6 +224,8 @@ def check_custom_tts_available(force: bool = False) -> tuple:
     with _TTS_AVAIL_LOCK:
         _TTS_AVAIL_CACHE.update({"key": cache_key, "ok": ok, "msg": msg, "ts": time.monotonic()})
     return ok, msg
+
+_CUSTOM_VOICES_LOCK = threading.Lock()
 
 def read_custom_voices_raw() -> list:
     v_json = CUSTOM_VOICE_DIR / "voices.json"
@@ -324,6 +338,8 @@ def run_tracked_subprocess(
                 terminate_process_tree(proc)
                 raise subprocess.TimeoutExpired(cmd, timeout)
             time.sleep(0.15)
+        if cancel_event and cancel_event.is_set():
+            raise JobCancelledError("用户已取消当前渲染任务")
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         return subprocess.CompletedProcess(
@@ -506,6 +522,8 @@ class PersistentF5WorkerManager:
                         if msg.get("_eof"):
                             tail = " ".join(stderr_tail[-3:])
                             self.stop()
+                            if cancel_event and cancel_event.is_set():
+                                raise JobCancelledError("用户已取消当前渲染任务")
                             break
                         if msg.get("req_id") == req_id:
                             if msg.get("ok"):
@@ -515,6 +533,9 @@ class PersistentF5WorkerManager:
                     raise
                 except Exception:
                     self.stop()
+
+        if cancel_event and cancel_event.is_set():
+            raise JobCancelledError("用户已取消当前渲染任务")
 
         # 安全回退：单次 CLI 执行
         custom_runner = BASE_DIR / "custom_voice_tts.py"
@@ -865,8 +886,6 @@ def get_all_voices(include_unready: bool = False):
     voices.extend(DEFAULT_VOICES)
     return voices
 
-VOICES = get_all_voices()
-
 HTML_WORKBENCH = r"""<!DOCTYPE html>
 <html lang="zh-CN" data-theme="light">
 <head>
@@ -1189,7 +1208,6 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           <span>返回编辑器</span>
         </button>
         <span id="studio-brand-text" style="font-weight: 700; font-size: 13px; letter-spacing: 0.5px; color: var(--text-primary);">OPENSCREEN STUDIO</span>
-        <span class="tag mono tag-active" style="font-size: 10px;" id="studio-ver-tag">V4.0</span>
         <select id="history-project-select" onchange="loadHistoryProject(this.value)" title="一键回载历史项目快照（还原视频、文案、分镜秒数、打码区间与音色）" style="background: var(--bg-well); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 4px 10px; font-size: 11.5px; max-width: 240px; min-height: 28px; outline: none; cursor: pointer;">
           <option value="">📂 历史项目回载 (0)</option>
         </select>
@@ -1849,6 +1867,27 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     const _urlParams = new URLSearchParams(window.location.search);
     const IS_EMBEDDED_DESKTOP = _urlParams.get('embedded') === '1';
     const HAS_DESKTOP_BAR = _urlParams.get('desktopBar') === '1';
+    const _STUDIO_TOKEN = (_urlParams.get('token') || '').trim();
+    if (_STUDIO_TOKEN) {
+      try {
+        const cleanParams = new URLSearchParams(window.location.search);
+        cleanParams.delete('token');
+        const qs = cleanParams.toString();
+        window.history.replaceState({}, '', window.location.pathname + (qs ? `?${qs}` : ''));
+      } catch (e) {}
+      const _origFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        if (urlStr.startsWith('/')) {
+          const nextInit = init ? { ...init } : {};
+          const hdrs = new Headers(nextInit.headers || (typeof input !== 'string' && input && input.headers ? input.headers : undefined));
+          hdrs.set('X-Studio-Token', _STUDIO_TOKEN);
+          nextInit.headers = hdrs;
+          return _origFetch(input, nextInit);
+        }
+        return _origFetch(input, init);
+      };
+    }
 
     function returnToDesktopEditor() {
       if (window.parent && window.parent !== window) {
@@ -2767,7 +2806,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         const sel = document.getElementById('history-project-select');
         if (!sel) return;
         sel.innerHTML = `<option value="">📂 历史项目回载 (${historyProjects.length})</option>` +
-          historyOptions.map(opt => `<option value="${opt.idx}">${opt.label}</option>`).join('');
+          historyOptions.map(opt => `<option value="${escapeHtml(opt.idx)}">${escapeHtml(opt.label)}</option>`).join('');
       } catch (e) {}
     }
 
@@ -2781,24 +2820,35 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       phasesBar.innerHTML = phases.map(p => {
         const isZoom = p.type === 'zoom';
         const bg = isZoom ? 'var(--color-accent-subtle)' : 'var(--bg-surface-raised)';
-        const border = isZoom ? 'rgba(59,130,246,0.3)' : 'var(--border-subtle)';
-        const dur = Number(p.duration) > 0 ? Number(p.duration) : Math.max(0.5, (Number(p.end) || 0) - (Number(p.start) || 0) || 4);
-        const labelFirst = String(p.label || '').split(' ')[0];
+        const border = isZoom ? 'var(--color-accent-border)' : 'var(--border-subtle)';
+        const pIdxNum = Number(p.index) || 0;
+        const pStartNum = Number(p.start) || 0;
+        const pEndNum = Number(p.end) || 0;
+        const dur = Number(p.duration) > 0 ? Number(p.duration) : Math.max(0.5, pEndNum - pStartNum || 4);
+        const labelFirst = escapeHtml(String(p.label || '').split(' ')[0]);
+        const titleTxt = escapeHtml(`分镜 P${pIdxNum} [${pStartNum}s~${pEndNum}s] ${p.label || ''}\n${p.hint || ''}\n预算 ${p.char_budget || '--'} 字 (点击跳转)`);
         return `
-          <div class="phase-storyboard-block mono" data-index="${p.index}"
+          <div class="phase-storyboard-block mono" data-index="${pIdxNum}"
                style="flex: ${dur}; min-width: 48px; background: ${bg}; border: 1px solid ${border}; border-radius: var(--r-tag); padding: 3px 6px; font-size: 9.5px; display: flex; flex-direction: column; justify-content: center; align-items: center; cursor: pointer; transition: transform 120ms ease, box-shadow 120ms ease; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;"
-               onclick="seekToPhase(${p.index}, ${p.start})" title="分镜 P${p.index} [${p.start}s~${p.end}s] ${p.label || ''}
-${p.hint || ''}
-预算 ${p.char_budget || '--'} 字 (点击跳转)">
-            <span style="font-weight: 600; color: ${isZoom ? 'var(--color-accent-text)' : 'var(--text-primary)'}; pointer-events: none;">P${p.index} ${p.start}s</span>
+               onclick="seekToPhase(${pIdxNum}, ${pStartNum})" title="${titleTxt}">
+            <span style="font-weight: 600; color: ${isZoom ? 'var(--color-accent-text)' : 'var(--text-primary)'}; pointer-events: none;">P${pIdxNum} ${pStartNum}s</span>
             <span style="font-size: 8.5px; color: var(--text-muted); pointer-events: none;">${labelFirst}</span>
           </div>
         `;
       }).join('');
     }
 
+    function clearActiveGridTimer() {
+      if (window._activeGridTimer) {
+        clearInterval(window._activeGridTimer);
+        window._activeGridTimer = null;
+      }
+      window._gridRunSeq = (window._gridRunSeq || 0) + 1;
+    }
+
     async function loadHistoryProject(idxStr) {
       if (idxStr === '') return;
+      clearActiveGridTimer();
       const proj = historyProjects[parseInt(idxStr, 10)];
       if (!proj) return;
       if (proj.videoPath) {
@@ -3137,7 +3187,7 @@ ${p.hint || ''}
           const col = m.warn ? 'var(--color-warning)' : 'var(--text-secondary)';
           const bg = m.warn ? 'var(--color-warning-subtle)' : 'var(--bg-well)';
           const tip = m.warn ? `偏长(${m.speed}x)` : (m.waited_sec > 0.2 ? `等画面+${m.waited_sec}s` : '1.0x');
-          return `<span class="mono" style="font-size:10px;padding:2px 6px;border-radius:var(--r-tag);background:${bg};color:${col};border:1px solid var(--border-subtle);" title="${m.sample_text || ''}">P${m.phase} ${m.actual_start}s · ${tip}</span>`;
+          return `<span class="mono" style="font-size:10px;padding:2px 6px;border-radius:var(--r-tag);background:${bg};color:${col};border:1px solid var(--border-subtle);" title="${escapeHtml(m.sample_text || '')}">P${Number(m.phase) || 0} ${Number(m.actual_start) || 0}s · ${escapeHtml(tip)}</span>`;
         }).join('');
       }
       if (gridWrap && gridImg && gridLink) {
@@ -3623,7 +3673,7 @@ ${p.hint || ''}
             const pIdx = parseInt(el.dataset.index, 10);
             if (pIdx === activeIdx) {
               el.style.border = '1px solid var(--color-accent)';
-              el.style.boxShadow = '0 0 10px rgba(59,130,246,0.6)';
+              el.style.boxShadow = '0 0 10px var(--color-accent-glow)';
               el.style.transform = 'translateY(-1px)';
             } else {
               el.style.border = '1px solid var(--border-subtle)';
@@ -3636,7 +3686,7 @@ ${p.hint || ''}
             const pIdx = parseInt(el.dataset.index, 10);
             if (pIdx === activeIdx) {
               el.style.outline = '1px solid var(--color-accent)';
-              el.style.boxShadow = '0 0 8px rgba(59,130,246,0.3)';
+              el.style.boxShadow = '0 0 8px var(--color-accent-border)';
             } else {
               el.style.outline = 'none';
               el.style.boxShadow = 'none';
@@ -4070,7 +4120,12 @@ ${p.hint}
         if (mIn && cfg.model) mIn.value = cfg.model;
 
         const kIn = document.getElementById('llm-key-input');
-        if (kIn && cfg.apiKey) kIn.value = cfg.apiKey;
+        if (kIn) {
+          kIn.value = '';
+          kIn.placeholder = cfg.hasApiKey
+            ? `已配置密钥（${cfg.apiKeyMasked || '••••'}，留空保留原密钥）`
+            : 'sk-xxxxxxxxxxxxxxxxxxxxxxxx';
+        }
 
         const sPrompt = document.getElementById('llm-sys-prompt');
         if (sPrompt && cfg.systemPrompt) sPrompt.value = cfg.systemPrompt;
@@ -4087,7 +4142,8 @@ ${p.hint}
     function updateLlmStatusBadge(cfg) {
       const pill = document.getElementById('llm-status-pill');
       if (!pill) return;
-      if (cfg && cfg.apiKey && cfg.apiKey.trim()) {
+      const hasKey = Boolean(cfg && (cfg.hasApiKey || (cfg.apiKey && cfg.apiKey.trim())));
+      if (hasKey) {
         pill.className = 'tag mono tag-active';
         const name = cfg.provider === 'deepseek' ? 'DeepSeek' : cfg.provider === 'openai' ? 'OpenAI' : (cfg.model || '大模型');
         pill.innerText = `${name} 就绪`;
@@ -4152,8 +4208,7 @@ ${p.hint}
         });
         const data = await res.json();
         if (data.success) {
-          window.currentLlmConfig = payload;
-          updateLlmStatusBadge(payload);
+          await loadLlmConfig();
           closeLlmModal();
           alert('大模型配置与提示词已保存。现在点击拟合按钮即可体验分镜深度润色。');
         } else {
@@ -4259,7 +4314,7 @@ ${p.hint}
       const bilingualOrder = document.getElementById('bilingual-order-select') ? document.getElementById('bilingual-order-select').value : 'orig_top';
 
       if (bilingualSubs) {
-        const hasLlmKey = window.currentLlmConfig && window.currentLlmConfig.apiKey && window.currentLlmConfig.apiKey.trim();
+        const hasLlmKey = Boolean(window.currentLlmConfig && (window.currentLlmConfig.hasApiKey || (window.currentLlmConfig.apiKey && window.currentLlmConfig.apiKey.trim())));
         if (!hasLlmKey) {
           alert('开启「双语字幕」需要借助大模型翻译能力。请先配置并保存您的 AI 大模型 API Key！');
           openLlmModal();
@@ -4335,23 +4390,27 @@ ${p.hint}
         renderSyncCheckReport(data.phaseMetrics || [], data.gridUrl || '');
         fetchHistoryProjects();
 
-        // 若九宫格正在后台异步生成，轻量轮询最多 20 秒自动补显
+        // 若九宫格正在后台异步生成，轻量轮询最多 20 秒自动补显（受全局句柄与序号保护，防旧任务覆盖）
+        clearActiveGridTimer();
         if (jobId && data.gridPending && !data.gridUrl) {
+          const mySeq = window._gridRunSeq;
           let tries = 0;
-          const gridTimer = setInterval(async () => {
+          window._activeGridTimer = setInterval(async () => {
+            if (mySeq !== window._gridRunSeq) { clearActiveGridTimer(); return; }
             tries++;
-            if (tries > 14) { clearInterval(gridTimer); return; }
+            if (tries > 14) { clearActiveGridTimer(); return; }
             try {
               const gr = await fetch('/api/jobs?id=' + encodeURIComponent(jobId));
               const gj = await gr.json();
+              if (mySeq !== window._gridRunSeq) { clearActiveGridTimer(); return; }
               if (gj && gj.job && gj.job.result && gj.job.result.gridUrl) {
-                clearInterval(gridTimer);
+                clearActiveGridTimer();
                 renderSyncCheckReport(gj.job.result.phaseMetrics || [], gj.job.result.gridUrl);
               } else if (gj && gj.job && gj.job.result && !gj.job.result.gridPending) {
-                clearInterval(gridTimer);
+                clearActiveGridTimer();
               }
             } catch (e) {
-              clearInterval(gridTimer);
+              clearActiveGridTimer();
             }
           }, 1400);
         }
@@ -4587,6 +4646,7 @@ def _execute_render_job(job: dict, data: dict) -> None:
 
         all_v = get_all_voices()
         voice_entry = next((v for v in all_v if v["id"] == voice_id), all_v[0])
+        _update_render_job(job, voice_type=voice_entry.get("type") or "edge")
 
         ts = f"{int(time.time() * 1000)}_{os.getpid()}"
         prefix = OUTPUT_DIR / f"tutorial_{ts}"
@@ -4740,11 +4800,15 @@ def _execute_render_job(job: dict, data: dict) -> None:
             pad_dur = round(actual_a_dur - actual_v_dur + 0.5, 2)
             v_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_dur}")
 
+        even_vw = (vw + (vw % 2)) if vw > 0 else 0
+        even_vh = (vh + (vh % 2)) if vh > 0 else 0
+        has_odd_dims = bool(vw > 0 and vh > 0 and (vw % 2 == 1 or vh % 2 == 1))
+
         dock_pad_filter = ""
         pad_h = 0
-        if burn_subs and subtitle_dock and vw > 0 and vh > 0:
-            pad_h = compute_dock_height(vh, is_bilingual=bilingual_applied)
-            dock_pad_filter = f"pad={vw}:{vh + pad_h}:0:0:color=#0d1117,drawbox=x=0:y={vh}:w={vw}:h=1:color=white@0.10:t=fill"
+        if burn_subs and subtitle_dock and even_vw > 0 and even_vh > 0:
+            pad_h = compute_dock_height(even_vh, is_bilingual=bilingual_applied)
+            dock_pad_filter = f"pad={even_vw}:{even_vh + pad_h}:0:0:color=#0d1117,drawbox=x=0:y={even_vh}:w={even_vw}:h=1:color=white@0.10:t=fill"
 
         if burn_subs and bilingual_applied and bilingual_items:
             ass_content = build_bilingual_ass(
@@ -4753,8 +4817,8 @@ def _execute_render_job(job: dict, data: dict) -> None:
                 font_size=font_size,
                 margin_v=max(14, margin_v - 4),
                 dock_mode=subtitle_dock,
-                video_w=vw if subtitle_dock else 0,
-                video_h=vh if subtitle_dock else 0,
+                video_w=even_vw if subtitle_dock else 0,
+                video_h=even_vh if subtitle_dock else 0,
                 dock_h=pad_h if subtitle_dock else 0
             )
             ass_path.write_text(ass_content, encoding="utf-8")
@@ -4772,12 +4836,16 @@ def _execute_render_job(job: dict, data: dict) -> None:
                     font_size=font_size,
                     margin_v=0,
                     dock_mode=True,
-                    video_w=vw,
-                    video_h=vh,
+                    video_w=even_vw,
+                    video_h=even_vh,
                     dock_h=pad_h
                 )
                 ass_path.write_text(ass_content, encoding="utf-8")
                 use_ass_file = True
+
+        # 非字幕槽路径下，若视频本身是奇数宽高且触发了重编码（打码/烧录字幕/末尾定格），自动向上补偶像素防止 yuv420p/硬编崩溃
+        if has_odd_dims and not dock_pad_filter and (blur_zones or v_filters or (burn_subs and (use_ass_file or srt_path.exists()))):
+            v_filters.insert(0, "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=#0d1117")
 
         sub_filter_str = ""
         if burn_subs and use_ass_file and ass_path.exists():
@@ -5062,14 +5130,65 @@ def sanitize_srt(raw_text: str) -> str:
     return "\n\n".join(clean_blocks) + "\n"
 
 class WorkbenchHandler(SimpleHTTPRequestHandler):
+    def _extract_cookie_token(self) -> str:
+        raw_cookie = self.headers.get("Cookie") or ""
+        for part in raw_cookie.split(";"):
+            kv = part.strip().split("=", 1)
+            if len(kv) == 2 and kv[0].strip() == "studio_session":
+                return kv[1].strip()
+        return ""
+
+    def _check_security(self, path: str, query: dict, is_post: bool = False) -> bool:
+        # 1. Host 白名单，阻断 DNS Rebinding 攻击
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        if raw_host:
+            host_only = raw_host.split(":", 1)[0] if not raw_host.startswith("[") else raw_host.split("]", 1)[0] + "]"
+            if host_only not in ("127.0.0.1", "localhost", "[::1]"):
+                self.send_error(403, "Forbidden Host")
+                return False
+
+        # 2. POST 请求校验 Origin（阻断恶意网页跨站表单/fetch 攻击）
+        if is_post:
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin:
+                ok_origin = (
+                    origin in ("http://127.0.0.1", "http://localhost", "http://[::1]")
+                    or origin.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:"))
+                )
+                if not ok_origin:
+                    self.send_error(403, "Forbidden Origin")
+                    return False
+
+        # 3. 桌面端每会话随机 Token 校验（OPENSCREEN_STUDIO_TOKEN 启用时生效）
+        if STUDIO_AUTH_TOKEN:
+            cand_hdr = (self.headers.get("X-Studio-Token") or "").strip()
+            cand_cookie = self._extract_cookie_token()
+            cand_q = (query.get("token", [""])[0] or "").strip()
+            valid = any(
+                c and hmac.compare_digest(c, STUDIO_AUTH_TOKEN)
+                for c in (cand_hdr, cand_cookie, cand_q)
+            )
+            if not valid:
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": "Unauthorized Studio Session"}).encode("utf-8"))
+                return False
+        return True
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
+        if not self._check_security(path, query, is_post=False):
+            return
+
         if path in ["/", "/index.html"]:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            if STUDIO_AUTH_TOKEN:
+                self.send_header("Set-Cookie", f"studio_session={STUDIO_AUTH_TOKEN}; HttpOnly; SameSite=Strict; Path=/")
             self.end_headers()
             self.wfile.write(HTML_WORKBENCH.encode("utf-8"))
             return
@@ -5133,10 +5252,17 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
 
         elif path == "/api/llm-config":
             cfg = load_llm_config()
+            raw_key = str(cfg.get("apiKey") or "").strip()
+            safe_cfg = {
+                **cfg,
+                "apiKey": "",
+                "hasApiKey": bool(raw_key),
+                "apiKeyMasked": _mask_api_key(raw_key),
+            }
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
-            self.wfile.write(json.dumps(cfg, ensure_ascii=False).encode("utf-8"))
+            self.wfile.write(json.dumps(safe_cfg, ensure_ascii=False).encode("utf-8"))
             return
 
         elif path == "/api/preview-voice":
@@ -5449,7 +5575,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                             break
             return
 
-        super().do_GET()
+        self.send_error(404, "Not Found")
 
     def do_HEAD(self):
         self.do_GET()
@@ -5472,20 +5598,47 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
+        if not self._check_security(path, query, is_post=True):
+            return
+
         try:
             if path == "/api/upload":
                 raw_filename = query.get("filename", ["video.mp4"])[0]
-                clean_name = os.path.basename(urllib.parse.unquote(raw_filename)) or "video.mp4"
+                clean_name = os.path.basename(urllib.parse.unquote(raw_filename)).strip() or "video.mp4"
+                ext = Path(clean_name).suffix.lower()
+                if ext not in ALLOWED_VIDEO_UPLOAD_EXTS:
+                    raise ValueError("仅支持上传 mp4 / mov / webm / mkv 视频文件")
+                safe_stem = re.sub(r"[^a-zA-Z0-9._\-\u4e00-\u9fff]", "_", Path(clean_name).stem).strip("._") or "video"
+                clean_name = f"{safe_stem[:120]}{ext}"
                 target_path = UPLOADS_DIR / clean_name
+                tmp_upload = UPLOADS_DIR / f".{clean_name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
 
-                length = max(0, int(self.headers.get("Content-Length", 0)))
+                try:
+                    length = max(0, int(self.headers.get("Content-Length", 0)))
+                except (TypeError, ValueError):
+                    length = 0
+                if length <= 0 or length > MAX_UPLOAD_BYTES:
+                    raise ValueError("上传视频大小非法或超过 4 GB 上限")
+
                 remaining = length
-                with open(target_path, "wb") as f:
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(remaining, 64 * 1024))
-                        if not chunk: break
-                        f.write(chunk)
-                        remaining -= len(chunk)
+                written = 0
+                try:
+                    with open(tmp_upload, "wb") as f:
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(remaining, 64 * 1024))
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > MAX_UPLOAD_BYTES:
+                                raise ValueError("上传视频超过 4 GB 上限")
+                            f.write(chunk)
+                            remaining -= len(chunk)
+                    if written != length:
+                        raise RuntimeError("上传被中断，文件不完整")
+                    os.replace(str(tmp_upload), str(target_path))
+                finally:
+                    if tmp_upload.exists():
+                        tmp_upload.unlink(missing_ok=True)
 
                 dur = get_video_duration(target_path)
                 self.send_response(200)
@@ -5523,6 +5676,13 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
 
             elif path == "/api/llm-config":
                 data = self._read_json_body()
+                existing_cfg = load_llm_config()
+                incoming_key = str(data.get("apiKey") or "").strip()
+                if not incoming_key and not bool(data.get("clearApiKey", False)):
+                    data["apiKey"] = str(existing_cfg.get("apiKey") or "").strip()
+                data.pop("clearApiKey", None)
+                data.pop("hasApiKey", None)
+                data.pop("apiKeyMasked", None)
                 save_llm_config(data)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -5541,6 +5701,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
 
             elif path == "/api/test-llm":
                 data = self._read_json_body()
+                if not str(data.get("apiKey") or "").strip():
+                    data["apiKey"] = str(load_llm_config().get("apiKey") or "").strip()
                 ok, msg = test_llm_connection(data)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -5566,7 +5728,6 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 voice_id = f"clone_{uuid.uuid4().hex[:8]}"
                 out_name, _, dur = transcode_custom_ref_audio(voice_id, filename, audio_b64, f"{voice_id}.wav")
 
-                entries = read_custom_voices_raw()
                 new_entry = {
                     "id": voice_id,
                     "name": name,
@@ -5575,8 +5736,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     "ref_audio": out_name,
                     "ref_text": ref_text,
                 }
-                entries.insert(0, new_entry)
-                write_custom_voices_raw(entries)
+                with _CUSTOM_VOICES_LOCK:
+                    entries = read_custom_voices_raw()
+                    entries.insert(0, new_entry)
+                    write_custom_voices_raw(entries)
 
                 engine_ok, engine_err = check_custom_tts_available()
                 if engine_ok:
@@ -5614,39 +5777,47 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 if not ref_text:
                     raise ValueError("请输入参考音频里对应的文字内容")
 
-                entries = read_custom_voices_raw()
-                idx = next((i for i, cv in enumerate(entries) if str(cv.get("id") or "") == target_id), -1)
-                if idx < 0:
-                    raise ValueError("未找到指定克隆音色")
-
-                old_entry = entries[idx]
-                old_ref_name = str(old_entry.get("ref_audio") or "").strip()
-                tag = str(data.get("tag") or old_entry.get("tag") or "F5-TTS · 本地克隆").strip()[:32] or "F5-TTS · 本地克隆"
-                new_ref_name = old_ref_name
-                audio_replaced = False
+                # 先在锁外完成耗时音频转码，避免阻塞其他读/写操作
+                transcoded_ref = None
+                transcoded_dur = 0.0
                 if audio_b64:
                     safe_vid = safe_voice_id(target_id)
-                    new_ref_name, _, dur = transcode_custom_ref_audio(
+                    transcoded_ref, _, transcoded_dur = transcode_custom_ref_audio(
                         target_id, filename, audio_b64, f"{safe_vid}_{uuid.uuid4().hex[:6]}.wav"
                     )
-                    audio_replaced = True
-                else:
-                    old_ref_path = (CUSTOM_VOICE_DIR / old_ref_name) if old_ref_name else None
-                    dur = get_video_duration(str(old_ref_path)) if (old_ref_path and old_ref_path.is_file()) else 0.0
 
-                updated_entry = {
-                    **old_entry,
-                    "id": target_id,
-                    "name": name,
-                    "role": role,
-                    "tag": tag,
-                    "ref_audio": new_ref_name,
-                    "ref_text": ref_text,
-                }
-                entries[idx] = updated_entry
-                write_custom_voices_raw(entries)
-                if audio_replaced and old_ref_name and old_ref_name != new_ref_name:
-                    remove_unshared_ref_audio(old_ref_name, entries)
+                with _CUSTOM_VOICES_LOCK:
+                    entries = read_custom_voices_raw()
+                    idx = next((i for i, cv in enumerate(entries) if str(cv.get("id") or "") == target_id), -1)
+                    if idx < 0:
+                        if transcoded_ref:
+                            remove_unshared_ref_audio(transcoded_ref, entries)
+                        raise ValueError("未找到指定克隆音色")
+
+                    old_entry = entries[idx]
+                    old_ref_name = str(old_entry.get("ref_audio") or "").strip()
+                    tag = str(data.get("tag") or old_entry.get("tag") or "F5-TTS · 本地克隆").strip()[:32] or "F5-TTS · 本地克隆"
+                    audio_replaced = bool(transcoded_ref)
+                    new_ref_name = transcoded_ref if audio_replaced else old_ref_name
+                    if audio_replaced:
+                        dur = transcoded_dur
+                    else:
+                        old_ref_path = (CUSTOM_VOICE_DIR / old_ref_name) if old_ref_name else None
+                        dur = get_video_duration(str(old_ref_path)) if (old_ref_path and old_ref_path.is_file()) else 0.0
+
+                    updated_entry = {
+                        **old_entry,
+                        "id": target_id,
+                        "name": name,
+                        "role": role,
+                        "tag": tag,
+                        "ref_audio": new_ref_name,
+                        "ref_text": ref_text,
+                    }
+                    entries[idx] = updated_entry
+                    write_custom_voices_raw(entries)
+                    if audio_replaced and old_ref_name and old_ref_name != new_ref_name:
+                        remove_unshared_ref_audio(old_ref_name, entries)
 
                 needs_rerender = (
                     name != str(old_entry.get("name") or "")
@@ -5715,20 +5886,21 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 target_id = str(data.get("id") or "").strip()
                 if not target_id:
                     raise ValueError("缺少音色 id")
-                entries = read_custom_voices_raw()
-                kept = []
-                removed = None
-                for cv in entries:
-                    if str(cv.get("id") or "") == target_id and removed is None:
-                        removed = cv
-                    else:
-                        kept.append(cv)
-                if not removed:
-                    raise ValueError("未找到指定克隆音色")
-                cancel_custom_voice_preview_job(target_id)
-                write_custom_voices_raw(kept)
-                remove_unshared_ref_audio(removed.get("ref_audio"), kept)
-                remove_preview_files(target_id)
+                with _CUSTOM_VOICES_LOCK:
+                    entries = read_custom_voices_raw()
+                    kept = []
+                    removed = None
+                    for cv in entries:
+                        if str(cv.get("id") or "") == target_id and removed is None:
+                            removed = cv
+                        else:
+                            kept.append(cv)
+                    if not removed:
+                        raise ValueError("未找到指定克隆音色")
+                    cancel_custom_voice_preview_job(target_id)
+                    write_custom_voices_raw(kept)
+                    remove_unshared_ref_audio(removed.get("ref_audio"), kept)
+                    remove_preview_files(target_id)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
@@ -5823,7 +5995,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 active_p = job.get("active_proc")
                 if active_p:
                     terminate_process_tree(active_p)
-                if job.get("stage") == "tts":
+                if job.get("stage") == "tts" and job.get("voice_type") == "custom":
                     _F5_WORKER.stop()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")

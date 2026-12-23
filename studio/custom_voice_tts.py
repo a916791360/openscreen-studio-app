@@ -118,6 +118,24 @@ def _compute_ref_signature(ref_audio: Path, ref_text: str) -> str:
     return h.hexdigest()[:16]
 
 
+def _compute_polyphone_signature() -> str:
+    """将内置多音字表与用户自定义词典内容纳入分段波形缓存指纹，改完多音字后自动失效旧错音缓存"""
+    h = hashlib.sha256()
+    try:
+        from pronunciation_dict import BUILTIN_POLYPHONE_PINYIN, DU1_WHITELIST
+        h.update(str(sorted(BUILTIN_POLYPHONE_PINYIN.items())).encode("utf-8"))
+        h.update(str(sorted(DU1_WHITELIST.items())).encode("utf-8"))
+    except Exception:
+        pass
+    custom_p = DATA_DIR / "pronunciation_custom.json"
+    try:
+        if custom_p.is_file():
+            h.update(custom_p.read_bytes())
+    except Exception:
+        pass
+    return h.hexdigest()[:12]
+
+
 def _prune_segment_cache() -> None:
     try:
         if not SEG_CACHE_DIR.exists():
@@ -273,6 +291,7 @@ class F5TTSEngine:
         active_ref_text = ref_text if ref_text is not None else DEFAULT_REF_TEXT
         nfe_val = max(8, min(32, int(nfe_step or 16)))
         ref_sig = _compute_ref_signature(active_ref_audio, active_ref_text)
+        poly_sig = _compute_polyphone_signature()
         segments = split_script_into_segments(text)
 
         # 检查是否所有分段全部命中磁盘波形缓存（全部命中甚至无需加载模型！）
@@ -280,7 +299,7 @@ class F5TTSEngine:
         all_cached = True
         for seg_text in segments:
             tts_text = normalize_text_for_tts(seg_text)
-            seg_key = hashlib.sha256(f"{ref_sig}|{speed:.3f}|{nfe_val}|{tts_text}".encode("utf-8")).hexdigest()[:24]
+            seg_key = hashlib.sha256(f"{ref_sig}|{poly_sig}|{speed:.3f}|{nfe_val}|{tts_text}".encode("utf-8")).hexdigest()[:24]
             cache_wav = SEG_CACHE_DIR / f"{seg_key}.wav"
             hit = cache_wav.is_file() and cache_wav.stat().st_size > 200
             if not hit:

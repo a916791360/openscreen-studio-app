@@ -33,8 +33,6 @@ VOICES = {
     "yunjian": ("zh-CN-YunjianNeural", "云健（沉稳影视男声 · 推荐：严肃企业培训）"),
     "xiaoyi": ("zh-CN-XiaoyiNeural", "晓伊（温柔解说女声）"),
     "yunxia": ("zh-CN-YunxiaNeural", "云夏（青春少年男声）"),
-    "liaoning": ("zh-CN-liaoning-XiaobeiNeural", "东北老妹儿（幽默接地气）"),
-    "shaanxi": ("zh-CN-shaanxi-XiaoniNeural", "陕西话（方言特色讲解）"),
 }
 
 def check_dependencies():

@@ -1,4 +1,5 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -45,6 +46,7 @@ export interface StudioEnsureResult {
 	ok: boolean;
 	url?: string;
 	port?: number;
+	token?: string;
 	version?: string;
 	ffmpeg?: boolean;
 	ffprobe?: boolean;
@@ -56,6 +58,7 @@ export interface StudioEnsureResult {
 let childProc: ChildProcess | null = null;
 let sidecarUrl: string | null = null;
 let sidecarPort: number | null = null;
+let sidecarToken: string | null = null;
 let lastError: string | null = null;
 let startPromise: Promise<StudioEnsureResult> | null = null;
 let voiceInstallProc: ChildProcess | null = null;
@@ -193,7 +196,10 @@ function writeVoiceExtConfig(next: VoiceExtConfig): VoiceExtConfig {
 		useMirror,
 		hfEndpoint: useMirror ? (next.hfEndpoint ?? "https://hf-mirror.com").trim() : "",
 	};
-	fs.writeFileSync(getVoiceExtConfigPath(), JSON.stringify(clean, null, 2), "utf8");
+	const dest = getVoiceExtConfigPath();
+	const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+	fs.writeFileSync(tmp, JSON.stringify(clean, null, 2), "utf8");
+	fs.renameSync(tmp, dest);
 	return clean;
 }
 
@@ -702,11 +708,16 @@ export async function openCustomVoiceDir(): Promise<{ ok: boolean; path: string 
 	return { ok: true, path: dir };
 }
 
-async function fetchHealth(baseUrl: string): Promise<Record<string, unknown> | null> {
+async function fetchHealth(
+	baseUrl: string,
+	token?: string | null,
+): Promise<Record<string, unknown> | null> {
 	try {
 		const ctrl = new AbortController();
 		const timer = setTimeout(() => ctrl.abort(), 1500);
-		const res = await fetch(`${baseUrl}/api/health`, { signal: ctrl.signal });
+		const headers: Record<string, string> = {};
+		if (token) headers["X-Studio-Token"] = token;
+		const res = await fetch(`${baseUrl}/api/health`, { signal: ctrl.signal, headers });
 		clearTimeout(timer);
 		if (!res.ok) return null;
 		return (await res.json()) as Record<string, unknown>;
@@ -717,12 +728,13 @@ async function fetchHealth(baseUrl: string): Promise<Record<string, unknown> | n
 
 export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 	if (childProc && sidecarUrl) {
-		const health = await fetchHealth(sidecarUrl);
+		const health = await fetchHealth(sidecarUrl, sidecarToken);
 		if (health?.ok) {
 			return {
 				ok: true,
 				url: sidecarUrl,
 				port: sidecarPort ?? undefined,
+				token: sidecarToken ?? undefined,
 				version: typeof health.version === "string" ? health.version : undefined,
 				ffmpeg: Boolean(health.ffmpeg),
 				ffprobe: Boolean(health.ffprobe),
@@ -730,6 +742,8 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 				dataDir: typeof health.dataDir === "string" ? health.dataDir : undefined,
 			};
 		}
+		// Health check failed while childProc still exists (hung/zombie): kill old process before respawning
+		await shutdownStudio();
 	}
 
 	if (startPromise) return startPromise;
@@ -749,6 +763,7 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 		const pyBin = resolvePythonExecutable(studioDir, runtimeDir);
 		const ffmpegDir = resolveFfmpegDir(runtimeDir);
 		const dataDir = getDataDir();
+		const sessionToken = crypto.randomBytes(16).toString("hex");
 
 		const args = [scriptPath, "--port", "0", "--no-browser", "--data-dir", dataDir];
 		if (ffmpegDir) {
@@ -763,6 +778,7 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 			PYTHONUNBUFFERED: "1",
 			OPENSCREEN_STUDIO_NO_BROWSER: "1",
 			OPENSCREEN_STUDIO_DATA_DIR: dataDir,
+			OPENSCREEN_STUDIO_TOKEN: sessionToken,
 		};
 		if (voiceCfg.linkedPython) {
 			env.OPENSCREEN_STUDIO_VOICE_PYTHON = voiceCfg.linkedPython;
@@ -811,12 +827,14 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 					if (m) {
 						sidecarUrl = m[1];
 						sidecarPort = Number(m[2]);
-						void fetchHealth(sidecarUrl).then((health) => {
+						sidecarToken = sessionToken;
+						void fetchHealth(sidecarUrl, sessionToken).then((health) => {
 							finish({
 								ok: true,
 								url: sidecarUrl ?? undefined,
 								port: sidecarPort ?? undefined,
-								version: typeof health?.version === "string" ? health.version : "V4.0",
+								token: sessionToken,
+								version: typeof health?.version === "string" ? health.version : "4.0.0",
 								ffmpeg: Boolean(health?.ffmpeg),
 								ffprobe: Boolean(health?.ffprobe),
 								edgeTts: Boolean(health?.edgeTts),
@@ -837,6 +855,7 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 				childProc = null;
 				sidecarUrl = null;
 				sidecarPort = null;
+				sidecarToken = null;
 				finish({ ok: false, error: msg });
 			});
 
@@ -845,6 +864,7 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 					childProc = null;
 					sidecarUrl = null;
 					sidecarPort = null;
+					sidecarToken = null;
 				}
 				if (!settled) {
 					const msg = `Studio exited early (code=${code}, signal=${signal}).${
@@ -939,6 +959,7 @@ export async function shutdownStudio(): Promise<void> {
 	childProc = null;
 	sidecarUrl = null;
 	sidecarPort = null;
+	sidecarToken = null;
 	if (!proc || proc.killed) return;
 	await new Promise<void>((resolve) => {
 		const timer = setTimeout(() => {
