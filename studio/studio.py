@@ -1287,11 +1287,11 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
               <div style="display: flex; flex-direction: column; gap: 4px;">
                 <label for="vext-name-input" style="font-size: 11.5px; color: var(--text-secondary);">音色名称</label>
-                <input type="text" id="vext-name-input" placeholder="例如：杨冉" style="width: 100%; min-height: 32px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
+                <input type="text" id="vext-name-input" placeholder="例如：张明" style="width: 100%; min-height: 32px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
               </div>
               <div style="display: flex; flex-direction: column; gap: 4px;">
                 <label for="vext-role-input" style="font-size: 11.5px; color: var(--text-secondary);">角色简介（选填）</label>
-                <input type="text" id="vext-role-input" placeholder="例如：产品讲师 · 1:1 复刻" style="width: 100%; min-height: 32px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
+                <input type="text" id="vext-role-input" placeholder="例如：产品讲师" style="width: 100%; min-height: 32px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary); border-radius: var(--r-control); padding: 0 10px; font-size: 12px; outline: none;">
               </div>
             </div>
             <div style="display: flex; flex-direction: column; gap: 6px;">
