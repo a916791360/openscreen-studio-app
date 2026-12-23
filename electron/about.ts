@@ -26,7 +26,7 @@ export const PRODUCT_NAME = "OpenScreen Studio";
  *  NSHumanReadableCopyright and the Windows LegalCopyright. That key is declared explicitly
  *  BECAUSE electron-builder otherwise derives those from package.json's `author` — a single
  *  name, which put a second attribution on the same binary this string appears in. */
-export const COPYRIGHT = "© 2026 杨冉 · OpenScreen Studio — MIT License";
+export const COPYRIGHT = "© 2026 OpenScreen Studio — MIT License";
 
 /** macOS opens its own About panel (the app menu's `role: "about"`), so it is the one platform
  *  that must not be shown the message box we build, and the only one whose panel needs
