@@ -15,7 +15,10 @@ OpenScreen Studio V3.5 · 软件教程多音字智能纠偏引擎
 import json
 import os
 import re
+import threading
 from pathlib import Path
+
+_PRON_WRITE_LOCK = threading.Lock()
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("OPENSCREEN_STUDIO_DATA_DIR") or BASE_DIR)
@@ -277,7 +280,21 @@ def save_custom_pronunciation_rules(rules: list) -> list:
             continue
         seen.add(w)
         clean.append({"word": w, "reading": r, "note": str(item.get("note") or "").strip()})
-    CUSTOM_DICT_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    CUSTOM_DICT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CUSTOM_DICT_FILE.with_name(f".{CUSTOM_DICT_FILE.name}.{os.getpid()}.tmp")
+    with _PRON_WRITE_LOCK:
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(clean, ensure_ascii=False, indent=2))
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(str(tmp), str(CUSTOM_DICT_FILE))
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
     return clean
 
 

@@ -14,11 +14,15 @@ Anti-AI-slop design: 零塑料渐变 · 严格时间轴字数拟合 · 精密工
   (访问 http://localhost:8765)
 """
 
+import atexit
 import base64
+from collections import OrderedDict
 import json
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -57,7 +61,10 @@ _bootstrap_sidecar_env()
 
 # 引入我们创建的 AI 解说词引擎与大模型配置管理
 from ai_script_generator import (
+    atomic_write_json,
+    build_openscreen_project_index,
     extract_beats_from_handoff,
+    extract_openscreen_beats_with_info,
     adapt_script_to_duration,
     load_llm_config,
     save_llm_config,
@@ -94,15 +101,21 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("OPENSCREEN_STUDIO_DATA_DIR") or BASE_DIR)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STUDIO_VERSION = "V4.0"
-REGISTERED_MEDIA_FILES = set()
+REGISTERED_MEDIA_FILES = OrderedDict()
 REGISTERED_MEDIA_LOCK = threading.Lock()
+MAX_REGISTERED_MEDIA = 200
+MAX_JSON_BODY_BYTES = 32 * 1024 * 1024
 
 def register_media_file(raw_path: str):
     try:
         rp = Path(raw_path).resolve()
         if rp.exists() and rp.is_file():
+            key = str(rp)
             with REGISTERED_MEDIA_LOCK:
-                REGISTERED_MEDIA_FILES.add(str(rp))
+                REGISTERED_MEDIA_FILES[key] = True
+                REGISTERED_MEDIA_FILES.move_to_end(key)
+                while len(REGISTERED_MEDIA_FILES) > MAX_REGISTERED_MEDIA:
+                    REGISTERED_MEDIA_FILES.popitem(last=False)
             return rp
     except Exception:
         pass
@@ -164,16 +177,41 @@ def get_custom_tts_env() -> dict:
         env.pop("HF_ENDPOINT", None)
     return env
 
-def check_custom_tts_available() -> tuple:
-    """自检本地专属音色推理环境 (PyTorch + F5-TTS)"""
+_TTS_AVAIL_LOCK = threading.Lock()
+_TTS_AVAIL_CACHE = {"key": None, "ok": False, "msg": "", "ts": 0.0}
+
+def _path_mtime_safe(p: Path) -> float:
+    try:
+        return p.stat().st_mtime if p.exists() else 0.0
+    except Exception:
+        return 0.0
+
+def check_custom_tts_available(force: bool = False) -> tuple:
+    """自检本地专属音色推理环境 (PyTorch + F5-TTS)，带指纹缓存，避免每次操作重复冷起 Python"""
     py_bin = get_custom_tts_python()
+    if not force and _F5_WORKER.is_alive_for(py_bin):
+        return True, ""
+    cfg_mtime = _path_mtime_safe(DATA_DIR / "voice_ext.json")
+    py_mtime = _path_mtime_safe(Path(py_bin)) if os.path.isabs(py_bin) else 0.0
+    venv_mtime = _path_mtime_safe(DATA_DIR / ".venv_tts")
+    cache_key = (py_bin, py_mtime, cfg_mtime, venv_mtime)
+    now = time.monotonic()
+    with _TTS_AVAIL_LOCK:
+        if not force and _TTS_AVAIL_CACHE["key"] == cache_key:
+            ttl = 120.0 if _TTS_AVAIL_CACHE["ok"] else 10.0
+            if (now - _TTS_AVAIL_CACHE["ts"]) < ttl:
+                return _TTS_AVAIL_CACHE["ok"], _TTS_AVAIL_CACHE["msg"]
     try:
         res = subprocess.run([py_bin, "-c", "import torch, f5_tts"], capture_output=True, timeout=25)
         if res.returncode != 0:
-            return False, "尚未安装专属声音克隆引擎 (PyTorch + F5-TTS)。请点击音色卡片右上角「管理克隆音色 → 扩展引擎」一键安装或关联已有环境，或先使用内置标准音色。"
-        return True, ""
+            ok, msg = False, "尚未安装专属声音克隆引擎 (PyTorch + F5-TTS)。请点击音色卡片右上角「管理克隆音色 → 扩展引擎」一键安装或关联已有环境，或先使用内置标准音色。"
+        else:
+            ok, msg = True, ""
     except Exception as e:
-        return False, f"专属音色环境检查异常: {str(e)}"
+        ok, msg = False, f"专属音色环境检查异常: {str(e)}"
+    with _TTS_AVAIL_LOCK:
+        _TTS_AVAIL_CACHE.update({"key": cache_key, "ok": ok, "msg": msg, "ts": time.monotonic()})
+    return ok, msg
 
 def read_custom_voices_raw() -> list:
     v_json = CUSTOM_VOICE_DIR / "voices.json"
@@ -188,7 +226,396 @@ def read_custom_voices_raw() -> list:
 def write_custom_voices_raw(entries: list) -> None:
     CUSTOM_VOICE_DIR.mkdir(parents=True, exist_ok=True)
     v_json = CUSTOM_VOICE_DIR / "voices.json"
-    v_json.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(v_json, entries)
+
+
+class JobCancelledError(RuntimeError):
+    pass
+
+
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+
+
+def _popen_group_kwargs() -> dict:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def terminate_process_tree(proc: subprocess.Popen) -> None:
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            proc.terminate()
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            proc.kill()
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def run_tracked_subprocess(
+    cmd: list,
+    env: dict = None,
+    timeout: float = 600.0,
+    cancel_event: threading.Event = None,
+    job_record: dict = None,
+) -> subprocess.CompletedProcess:
+    """带进程组追踪、实时取消与超时清理的子进程执行器，杜绝退出/取消时遗留孤儿 ffmpeg/python 进程"""
+    if cancel_event and cancel_event.is_set():
+        raise JobCancelledError("用户已取消当前渲染任务")
+
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **_popen_group_kwargs(),
+    )
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    if job_record is not None:
+        job_record["active_proc"] = proc
+
+    out_chunks = []
+    err_chunks = []
+
+    def _drain(stream, bucket):
+        try:
+            if stream:
+                bucket.append(stream.read())
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + float(timeout) if timeout else None
+    try:
+        while proc.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                terminate_process_tree(proc)
+                raise JobCancelledError("用户已取消当前渲染任务")
+            if deadline is not None and time.monotonic() > deadline:
+                terminate_process_tree(proc)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(0.15)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        return subprocess.CompletedProcess(
+            cmd, proc.returncode, "".join(out_chunks), "".join(err_chunks)
+        )
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+        if job_record is not None and job_record.get("active_proc") is proc:
+            job_record["active_proc"] = None
+
+
+class PersistentF5WorkerManager:
+    """
+    【V4.0 常驻懒加载 F5-TTS Worker 管理器】
+    - 首次使用时拉起常驻进程并保持 1.3GB 模型权重在显存/内存中；
+    - 空闲 10 分钟自动退出释放内存；
+    - 取消渲染时立即中断 Worker 进程组，异常时自动重启或降级单次 CLI 执行。
+    """
+
+    def __init__(self):
+        self._call_lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._proc = None
+        self._py_bin = None
+        self._res_queue = None
+        self._stderr_tail = []
+
+    def is_alive_for(self, py_bin: str) -> bool:
+        with self._proc_lock:
+            return bool(self._proc and self._proc.poll() is None and self._py_bin == py_bin)
+
+    def stop(self) -> None:
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
+            self._py_bin = None
+            self._res_queue = None
+        if proc:
+            try:
+                if proc.stdin and proc.poll() is None:
+                    proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            terminate_process_tree(proc)
+
+    def _start_locked(self, py_bin: str) -> bool:
+        if self._proc and self._proc.poll() is None and self._py_bin == py_bin:
+            return True
+        self.stop()
+        worker_script = BASE_DIR / "f5_tts_worker.py"
+        if not worker_script.is_file():
+            return False
+        res_q = queue.Queue()
+        stderr_tail = []
+        proc = subprocess.Popen(
+            [py_bin, "-u", str(worker_script), "--idle-timeout", "600"],
+            env=get_custom_tts_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            **_popen_group_kwargs(),
+        )
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.add(proc)
+
+        def _read_stdout():
+            try:
+                for line in proc.stdout:
+                    s = line.strip()
+                    if s.startswith("F5_RES:"):
+                        try:
+                            res_q.put(json.loads(s[7:]))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
+                res_q.put({"_eof": True})
+                with _ACTIVE_PROCS_LOCK:
+                    _ACTIVE_PROCS.discard(proc)
+
+        def _read_stderr():
+            try:
+                for line in proc.stderr:
+                    s = line.strip()
+                    if s:
+                        stderr_tail.append(s)
+                        if len(stderr_tail) > 40:
+                            del stderr_tail[:20]
+            except Exception:
+                pass
+
+        threading.Thread(target=_read_stdout, name="f5-worker-out", daemon=True).start()
+        threading.Thread(target=_read_stderr, name="f5-worker-err", daemon=True).start()
+
+        # 等待握手 ready（最多 30s）
+        deadline = time.monotonic() + 30.0
+        ready = False
+        while time.monotonic() < deadline:
+            try:
+                msg = res_q.get(timeout=0.3)
+                if msg.get("_eof"):
+                    break
+                if msg.get("ready"):
+                    ready = True
+                    break
+            except queue.Empty:
+                if proc.poll() is not None:
+                    break
+        if not ready:
+            terminate_process_tree(proc)
+            return False
+
+        with self._proc_lock:
+            self._proc = proc
+            self._py_bin = py_bin
+            self._res_queue = res_q
+            self._stderr_tail = stderr_tail
+        return True
+
+    def synthesize(
+        self,
+        text: str,
+        output_audio: Path,
+        output_srt: Path,
+        speed: float,
+        ref_audio: Path,
+        ref_text: str,
+        nfe_step: int = 16,
+        timeout: float = 180.0,
+        cancel_event: threading.Event = None,
+    ) -> tuple:
+        """调用常驻 Worker 合成；若 Worker 不可用则自动回退单次 CLI。返回 (ok, err_msg, stats)"""
+        py_bin = get_custom_tts_python()
+        with self._call_lock:
+            if cancel_event and cancel_event.is_set():
+                raise JobCancelledError("用户已取消当前渲染任务")
+            if self._start_locked(py_bin):
+                req_id = uuid.uuid4().hex[:12]
+                payload = {
+                    "req_id": req_id,
+                    "cmd": "synthesize",
+                    "text": text,
+                    "output_audio": str(output_audio),
+                    "output_srt": str(output_srt),
+                    "speed": float(speed),
+                    "ref_audio": str(ref_audio),
+                    "ref_text": str(ref_text or ""),
+                    "nfe_step": int(nfe_step or 16),
+                }
+                with self._proc_lock:
+                    proc = self._proc
+                    res_q = self._res_queue
+                    stderr_tail = self._stderr_tail
+                try:
+                    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                    deadline = time.monotonic() + float(timeout)
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            self.stop()
+                            raise JobCancelledError("用户已取消当前渲染任务")
+                        if time.monotonic() > deadline:
+                            self.stop()
+                            return False, f"专属音色推理超时（超过 {int(timeout)} 秒）", {}
+                        try:
+                            msg = res_q.get(timeout=0.2)
+                        except queue.Empty:
+                            if proc.poll() is not None:
+                                tail = " ".join(stderr_tail[-3:])
+                                self.stop()
+                                return False, f"常驻推理进程异常退出: {tail[:180]}" if tail else "常驻推理进程异常退出", {}
+                            continue
+                        if msg.get("_eof"):
+                            tail = " ".join(stderr_tail[-3:])
+                            self.stop()
+                            break
+                        if msg.get("req_id") == req_id:
+                            if msg.get("ok"):
+                                return True, "", msg.get("stats") or {}
+                            return False, str(msg.get("error") or "专属音色合成失败"), {}
+                except JobCancelledError:
+                    raise
+                except Exception:
+                    self.stop()
+
+        # 安全回退：单次 CLI 执行
+        custom_runner = BASE_DIR / "custom_voice_tts.py"
+        cmd = [
+            py_bin, str(custom_runner),
+            "--text", text,
+            "--output-audio", str(output_audio),
+            "--output-srt", str(output_srt),
+            "--speed", str(speed),
+            "--ref-audio", str(ref_audio),
+            "--ref-text", str(ref_text or ""),
+            "--nfe-step", str(int(nfe_step or 16)),
+        ]
+        try:
+            proc_res = run_tracked_subprocess(
+                cmd, env=get_custom_tts_env(), timeout=timeout, cancel_event=cancel_event
+            )
+            if proc_res.returncode != 0:
+                detail = extract_subprocess_error(proc_res.stderr, proc_res.stdout)
+                return False, detail or "专属音色合成失败", {}
+            return True, "", {}
+        except subprocess.TimeoutExpired:
+            return False, f"专属音色推理超时（超过 {int(timeout)} 秒）", {}
+
+
+_F5_WORKER = PersistentF5WorkerManager()
+
+
+def cleanup_all_subprocesses() -> None:
+    try:
+        _F5_WORKER.stop()
+    except Exception:
+        pass
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for p in procs:
+        terminate_process_tree(p)
+
+
+atexit.register(cleanup_all_subprocesses)
+
+
+_HW_ENC_LOCK = threading.Lock()
+_HW_ENC_CACHE = None
+
+
+def detect_hw_video_encoder() -> tuple:
+    """
+    【V4.0 硬件视频编码器自动探测（带缓存）】
+    macOS 优先 h264_videotoolbox；Windows 依次探测 h264_nvenc / h264_qsv / h264_amf（做 1 帧空跑验证驱动可用）；
+    全部不可用时安全回退 libx264。返回 (encoder_name, ffmpeg_video_args)。
+    """
+    global _HW_ENC_CACHE
+    with _HW_ENC_LOCK:
+        if _HW_ENC_CACHE is not None:
+            return _HW_ENC_CACHE
+
+    sw_fallback = ("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"])
+    if not shutil.which("ffmpeg"):
+        return sw_fallback
+
+    try:
+        enc_out = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5
+        ).stdout or ""
+    except Exception:
+        enc_out = ""
+
+    candidates = []
+    if sys.platform == "darwin":
+        if "h264_videotoolbox" in enc_out:
+            candidates.append((
+                "h264_videotoolbox",
+                ["-c:v", "h264_videotoolbox", "-q:v", "62", "-allow_sw", "1", "-pix_fmt", "yuv420p"],
+            ))
+    elif sys.platform == "win32":
+        if "h264_nvenc" in enc_out:
+            candidates.append(("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-pix_fmt", "yuv420p"]))
+        if "h264_qsv" in enc_out:
+            candidates.append(("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "22", "-pix_fmt", "nv12"]))
+        if "h264_amf" in enc_out:
+            candidates.append(("h264_amf", ["-c:v", "h264_amf", "-quality", "balanced", "-pix_fmt", "yuv420p"]))
+
+    chosen = sw_fallback
+    for name, v_args in candidates:
+        try:
+            probe_cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=160x90:d=0.04",
+                "-frames:v", "1", *v_args, "-f", "null", "-",
+            ]
+            pr = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=6)
+            if pr.returncode == 0:
+                chosen = (name, v_args)
+                break
+        except Exception:
+            continue
+
+    with _HW_ENC_LOCK:
+        _HW_ENC_CACHE = chosen
+    return chosen
 
 RECORDINGS_DIR = get_openscreen_recordings_dir()
 DOWNLOADS_DIR = Path.home() / "Downloads"
@@ -288,25 +715,23 @@ def render_custom_voice_preview_sync(voice_entry: dict, gen: int = 0) -> tuple:
     if not ref_audio or not ref_audio.is_file():
         return False, "参考音频文件缺失，请重新编辑上传参考音频。", preview_file
 
-    custom_runner = BASE_DIR / "custom_voice_tts.py"
-    py_bin = get_custom_tts_python()
     nonce = f"{gen}_{os.getpid()}_{uuid.uuid4().hex[:4]}"
     tmp_mp3 = OUTPUT_DIR / f"preview_{safe_vid}_tmp_{nonce}.mp3"
     tmp_srt = tmp_mp3.with_suffix(".srt")
     tmp_raw = tmp_mp3.with_suffix(".raw.wav")
-    cmd = [
-        py_bin, str(custom_runner),
-        "--text", f"你好，我是{voice_entry.get('name') or '专属音色'}，很高兴为您带来本期教程解说。",
-        "--output-audio", str(tmp_mp3),
-        "--output-srt", str(tmp_srt),
-        "--ref-audio", str(ref_audio),
-        "--ref-text", str(voice_entry.get("ref_text") or ""),
-    ]
     try:
-        proc = subprocess.run(cmd, env=get_custom_tts_env(), capture_output=True, text=True, timeout=180)
-        if proc.returncode != 0 or not is_preview_file_ready(tmp_mp3):
-            detail = extract_subprocess_error(proc.stderr, proc.stdout)
-            return False, (f"样音渲染失败：{detail}" if detail else "样音渲染失败，请确认参考音频与参考文本匹配后重试。"), preview_file
+        syn_ok, syn_err, _ = _F5_WORKER.synthesize(
+            text=f"你好，我是{voice_entry.get('name') or '专属音色'}，很高兴为您带来本期教程解说。",
+            output_audio=tmp_mp3,
+            output_srt=tmp_srt,
+            speed=1.0,
+            ref_audio=ref_audio,
+            ref_text=str(voice_entry.get("ref_text") or ""),
+            nfe_step=12,
+            timeout=180.0,
+        )
+        if not syn_ok or not is_preview_file_ready(tmp_mp3):
+            return False, (f"样音渲染失败：{syn_err}" if syn_err else "样音渲染失败，请确认参考音频与参考文本匹配后重试。"), preview_file
         if gen > 0:
             with CUSTOM_PREVIEW_LOCK:
                 cur = CUSTOM_PREVIEW_JOBS.get(voice_id)
@@ -998,10 +1423,25 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         </div>
 
         <!-- Master Synthesis Deck -->
-        <div style="padding: 16px; border-top: 1px solid var(--border-subtle); background: var(--bg-header); border-bottom-left-radius: var(--r-card); border-bottom-right-radius: var(--r-card);">
+        <div style="padding: 16px; border-top: 1px solid var(--border-subtle); background: var(--bg-header); border-bottom-left-radius: var(--r-card); border-bottom-right-radius: var(--r-card); display: flex; flex-direction: column; gap: 10px;">
           <button id="render-master-btn" class="btn btn-primary" style="width: 100%; min-height: 40px; font-size: 13px;" onclick="startMasterSynthesis()">
             导出成片 (渲染视频 + AI配音 + 同步字幕)
           </button>
+          <div id="render-progress-panel" style="display: none; flex-direction: column; gap: 8px; padding: 12px 14px; background: var(--bg-well); border: 1px solid var(--border-subtle); border-radius: var(--r-control);">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px;">
+              <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
+                <svg class="icon spin" viewBox="0 0 24 24" style="width: 13px; height: 13px; color: var(--color-accent);"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-dasharray="31.4 31.4"/></svg>
+                <span id="render-progress-label" style="color: var(--text-primary); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">准备渲染…</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+                <span id="render-progress-meta" class="tag mono">0% · 0s</span>
+                <button type="button" id="render-cancel-btn" class="btn btn-sm" style="color: var(--color-danger);" onclick="cancelMasterSynthesis()">取消渲染</button>
+              </div>
+            </div>
+            <div style="width: 100%; height: 4px; background: var(--border-default); border-radius: var(--r-tag); overflow: hidden;">
+              <div id="render-progress-fill" style="width: 6%; height: 100%; background: var(--color-accent); transition: width 260ms ease-out;"></div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1453,6 +1893,15 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         document.documentElement.setAttribute('data-theme', msg.theme);
         try { localStorage.setItem('studio_theme', msg.theme); } catch (e) {}
         if (typeof updateThemeBtn === 'function') updateThemeBtn(msg.theme);
+      } else if (msg.type === 'openscreen-studio:visibility' && msg.visible === false) {
+        try {
+          const sp = document.getElementById('stage-player');
+          if (sp && !sp.paused) sp.pause();
+          const fp = document.getElementById('final-playback-monitor');
+          if (fp && !fp.paused) fp.pause();
+          if (typeof stopMainVoicePreview === 'function') stopMainVoicePreview();
+          if (typeof stopModalPreview === 'function') stopModalPreview();
+        } catch (e) {}
       }
     });
 
@@ -1777,6 +2226,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       }).join('');
     }
 
+    let _lastCustomVoicesDigest = '';
+
     async function loadCustomVoicesList(opts) {
       const list = document.getElementById('vext-custom-list');
       const silent = Boolean(opts && opts.silent);
@@ -1796,7 +2247,11 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         if (_voiceEditingId && !items.some(v => v.id === _voiceEditingId)) {
           cancelEditCustomVoice();
         }
-        if (list) renderCustomVoicesRows();
+        const nextDigest = JSON.stringify(items.map(v => [v.id, v.name, v.role, v.duration, v.previewStatus, v.previewError, v.ref_text])) + '|' + (_voiceEditingId || '') + '|' + (_voiceDeleteConfirmId || '') + '|' + (_modalPreviewVoiceId || '');
+        if (list && (!silent || nextDigest !== _lastCustomVoicesDigest)) {
+          _lastCustomVoicesDigest = nextDigest;
+          renderCustomVoicesRows();
+        }
         updateVoiceExtLauncherLabel();
         scheduleCustomVoicesPoll();
 
@@ -3817,15 +4272,21 @@ ${p.hint}
       }
 
       const btn = document.getElementById('render-master-btn');
+      const panel = document.getElementById('render-progress-panel');
+      const progLabel = document.getElementById('render-progress-label');
+      const progMeta = document.getElementById('render-progress-meta');
+      const progFill = document.getElementById('render-progress-fill');
+      const cancelBtn = document.getElementById('render-cancel-btn');
+
       btn.disabled = true;
-      if (activeVoice === 'my_voice' || (voicesList.find(x => x.id === activeVoice) || {}).type === 'custom') {
-        btn.innerText = bilingualSubs
-          ? '🧠 专属音色推理 + 大模型双语翻译与压制中，请耐心稍候...'
-          : '🧠 专属音色本地神经推理与对齐中 (约需40~60秒)，请耐心稍候...';
-      } else {
-        btn.innerText = bilingualSubs
-          ? `正在进行 AI 配音、大模型翻译 (${targetLang}) 与双语压制，请稍候...`
-          : '正在进行音视频精确对齐与字幕压制，请稍候...';
+      btn.innerText = '渲染任务运行中…';
+      if (panel) panel.style.display = 'flex';
+      if (progLabel) progLabel.textContent = '正在提交合成任务…';
+      if (progMeta) progMeta.textContent = '5% · 0s';
+      if (progFill) progFill.style.width = '5%';
+      if (cancelBtn) {
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = '取消渲染';
       }
 
       const v = parseInt(document.getElementById('rate-slider').value, 10) || 0;
@@ -3836,31 +4297,7 @@ ${p.hint}
       const holdLastFrame = true;
       const fontSize = burnSubs ? subModeVal : "10.5";
 
-      try {
-        const res = await fetch('/api/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            videoPath: activeVideoPath,
-            script: script,
-            voice: activeVoice,
-            rate: rateStr,
-            burnSubtitles: burnSubs,
-            subtitleDock: subtitleDock,
-            fontSize: fontSize,
-            holdLastFrame: holdLastFrame,
-            bilingualSubtitles: bilingualSubs,
-            targetLanguage: targetLang,
-            bilingualOrder: bilingualOrder,
-            phases: window.activePhases || [],
-            phaseLock: true,
-            privacyBlurs: privacyBlurs || []
-          })
-        });
-
-        const data = await res.json();
-        if (!data.success) throw new Error(data.error);
-
+      const applyRenderSuccess = (data, jobId) => {
         const deck = document.getElementById('result-deck');
         const player = document.getElementById('final-playback-monitor');
         const badge = document.getElementById('result-filename-badge');
@@ -3868,7 +4305,7 @@ ${p.hint}
 
         deck.style.display = 'block';
         player.src = data.videoUrl;
-        badge.innerText = data.videoName;
+        badge.innerText = data.encoder ? `${data.videoName} · ${data.encoder}` : data.videoName;
 
         if (biBadge) {
           if (data.bilingualWarning) {
@@ -3898,14 +4335,115 @@ ${p.hint}
         renderSyncCheckReport(data.phaseMetrics || [], data.gridUrl || '');
         fetchHistoryProjects();
 
+        // 若九宫格正在后台异步生成，轻量轮询最多 20 秒自动补显
+        if (jobId && data.gridPending && !data.gridUrl) {
+          let tries = 0;
+          const gridTimer = setInterval(async () => {
+            tries++;
+            if (tries > 14) { clearInterval(gridTimer); return; }
+            try {
+              const gr = await fetch('/api/jobs?id=' + encodeURIComponent(jobId));
+              const gj = await gr.json();
+              if (gj && gj.job && gj.job.result && gj.job.result.gridUrl) {
+                clearInterval(gridTimer);
+                renderSyncCheckReport(gj.job.result.phaseMetrics || [], gj.job.result.gridUrl);
+              } else if (gj && gj.job && gj.job.result && !gj.job.result.gridPending) {
+                clearInterval(gridTimer);
+              }
+            } catch (e) {
+              clearInterval(gridTimer);
+            }
+          }, 1400);
+        }
+
         deck.scrollIntoView({ behavior: 'smooth' });
-        player.play();
+        player.play().catch(() => {});
+      };
+
+      try {
+        const res = await fetch('/api/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            videoPath: activeVideoPath,
+            script: script,
+            voice: activeVoice,
+            rate: rateStr,
+            burnSubtitles: burnSubs,
+            subtitleDock: subtitleDock,
+            fontSize: fontSize,
+            holdLastFrame: holdLastFrame,
+            bilingualSubtitles: bilingualSubs,
+            targetLanguage: targetLang,
+            bilingualOrder: bilingualOrder,
+            phases: window.activePhases || [],
+            phaseLock: true,
+            privacyBlurs: privacyBlurs || [],
+            asyncMode: true
+          })
+        });
+
+        const initData = await res.json().catch(() => ({}));
+        if (!res.ok || !initData.success) {
+          throw new Error(initData.error || `提交渲染任务失败 (HTTP ${res.status})`);
+        }
+
+        if (!initData.async || !initData.jobId) {
+          applyRenderSuccess(initData, null);
+          return;
+        }
+
+        window._activeRenderJobId = initData.jobId;
+        while (true) {
+          await new Promise(r => setTimeout(r, 700));
+          const jr = await fetch('/api/jobs?id=' + encodeURIComponent(initData.jobId));
+          const jdata = await jr.json().catch(() => ({}));
+          const job = jdata && jdata.job;
+          if (!jr.ok || !job) {
+            throw new Error((jdata && jdata.error) || '查询渲染任务状态失败');
+          }
+          const pct = Math.max(5, Math.min(100, Number(job.progress || 0)));
+          const sec = Math.max(0, Math.round(Number(job.elapsedSec || 0)));
+          if (progLabel) progLabel.textContent = job.stageLabel || '渲染处理中…';
+          if (progMeta) progMeta.textContent = `${pct}% · ${sec}s`;
+          if (progFill) progFill.style.width = `${pct}%`;
+
+          if (job.status === 'done') {
+            applyRenderSuccess(job.result, job.id);
+            break;
+          } else if (job.status === 'cancelled') {
+            break;
+          } else if (job.status === 'error') {
+            throw new Error(job.error || '视频渲染失败');
+          }
+        }
       } catch (err) {
-        alert('渲染失败: ' + err.message);
+        alert('渲染失败: ' + (err && err.message ? err.message : '未知错误'));
       } finally {
+        window._activeRenderJobId = null;
+        if (panel) panel.style.display = 'none';
         btn.disabled = false;
         btn.innerText = '导出成片 (渲染视频 + AI配音 + 同步字幕)';
       }
+    }
+
+    async function cancelMasterSynthesis() {
+      const jobId = window._activeRenderJobId;
+      if (!jobId) return;
+      const cancelBtn = document.getElementById('render-cancel-btn');
+      const progLabel = document.getElementById('render-progress-label');
+      if (cancelBtn) {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = '取消中…';
+      }
+      if (progLabel) progLabel.textContent = '正在中止任务并清理子进程…';
+      try {
+        await fetch('/api/jobs/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: jobId }),
+        });
+      } catch (e) {}
     }
 
     initWorkbench();
@@ -3953,8 +4491,23 @@ def get_video_duration(file_path):
     """【V3.3】复用三层降级时长解析（ffprobe -> ffmpeg -> 纯 Python MP4 mvhd 解析）"""
     return get_file_duration(Path(file_path)) if file_path else 0.0
 
+_RES_CACHE_LOCK = threading.Lock()
+_RES_CACHE = OrderedDict()
+
+
 def get_video_resolution(file_path) -> tuple:
-    """获取视频像素宽高 (width, height)，失败时返回 (0, 0)"""
+    """获取视频像素宽高 (width, height)，带文件指纹缓存"""
+    try:
+        p = Path(file_path)
+        st = p.stat()
+        key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+        with _RES_CACHE_LOCK:
+            if key in _RES_CACHE:
+                _RES_CACHE.move_to_end(key)
+                return _RES_CACHE[key]
+    except Exception:
+        key = None
+    dims = (0, 0)
     try:
         if shutil.which("ffprobe"):
             res = subprocess.run(
@@ -3963,15 +4516,520 @@ def get_video_resolution(file_path) -> tuple:
             )
             parts = res.stdout.strip().split("x")
             if len(parts) == 2:
-                return int(parts[0]), int(parts[1])
-        if shutil.which("ffmpeg"):
+                dims = (int(parts[0]), int(parts[1]))
+        if dims == (0, 0) and shutil.which("ffmpeg"):
             res = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(file_path)], capture_output=True, text=True, timeout=5)
             m = re.search(r"Video:.*?,\s*(\d{3,5})x(\d{3,5})", res.stderr or "")
             if m:
-                return int(m.group(1)), int(m.group(2))
+                dims = (int(m.group(1)), int(m.group(2)))
     except Exception:
         pass
-    return 0, 0
+    if key and dims != (0, 0):
+        with _RES_CACHE_LOCK:
+            _RES_CACHE[key] = dims
+            _RES_CACHE.move_to_end(key)
+            while len(_RES_CACHE) > 512:
+                _RES_CACHE.popitem(last=False)
+    return dims
+
+
+RENDER_JOBS_LOCK = threading.Lock()
+RENDER_JOBS = OrderedDict()
+_ACTIVE_RENDER_JOB_ID = None
+
+
+def _serialize_render_job(job: dict) -> dict:
+    return {
+        "id": job["id"],
+        "status": job["status"],
+        "stage": job["stage"],
+        "stageLabel": job["stageLabel"],
+        "progress": job["progress"],
+        "elapsedSec": round(
+            (job.get("finishedAt") or time.monotonic()) - job["startedAt"], 1
+        ),
+        "encoder": job.get("encoder") or "",
+        "result": job.get("result"),
+        "error": job.get("error") or "",
+    }
+
+
+def _update_render_job(job: dict, **kwargs) -> None:
+    with RENDER_JOBS_LOCK:
+        job.update(kwargs)
+
+
+def _execute_render_job(job: dict, data: dict) -> None:
+    global _ACTIVE_RENDER_JOB_ID
+    cancel_ev = job["cancel_event"]
+    aligned_wav_path = None
+
+    def _check_cancel():
+        if cancel_ev.is_set():
+            raise JobCancelledError("用户已取消当前渲染任务")
+
+    try:
+        raw_vpath = str(data.get("videoPath") or "").strip()
+        if not raw_vpath or not os.path.exists(raw_vpath):
+            raise ValueError("未找到指定的源录屏视频文件，请重新选择视频")
+        video_path = Path(raw_vpath)
+        script = str(data.get("script") or "").strip()
+        if not script:
+            raise ValueError("解说词台词不能为空")
+        voice_id = str(data.get("voice") or "xiaoxiao")
+        rate = str(data.get("rate") or "+0%")
+        burn_subs = bool(data.get("burnSubtitles", True))
+        subtitle_dock = bool(data.get("subtitleDock", False))
+        hold_last_frame = bool(data.get("holdLastFrame", True))
+        bilingual_subs = bool(data.get("bilingualSubtitles", False))
+        target_lang = str(data.get("targetLanguage") or "English").strip() or "English"
+        bilingual_order = str(data.get("bilingualOrder") or "orig_top").strip()
+
+        all_v = get_all_voices()
+        voice_entry = next((v for v in all_v if v["id"] == voice_id), all_v[0])
+
+        ts = f"{int(time.time() * 1000)}_{os.getpid()}"
+        prefix = OUTPUT_DIR / f"tutorial_{ts}"
+        audio_path = prefix.with_suffix(".mp3")
+        srt_path = prefix.with_suffix(".srt")
+        ass_path = prefix.with_suffix(".ass")
+        aligned_wav_path = prefix.with_suffix(".aligned.wav")
+        final_video = prefix.with_name(f"tutorial_{ts}_final.mp4")
+
+        font_size = safe_duration(data.get("fontSize"), 10.5)
+        margin_v = 22 if font_size <= 11.5 else 26
+
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError(
+                "系统未检测到 FFmpeg 核心工具！音视频合成与字幕压制需要 FFmpeg。\n"
+                "👉 Windows: 打开终端运行 `winget install Gyan.FFmpeg`\n"
+                "👉 macOS: 终端运行 `brew install ffmpeg`\n"
+                "安装完成后重新点击导出成片即可！"
+            )
+
+        _check_cancel()
+        if voice_entry.get("type") == "custom":
+            _update_render_job(job, stage="tts", stageLabel="1/4 专属音色本地推理中（已启用常驻模型与分段缓存）…", progress=15)
+            ok, err_msg = check_custom_tts_available()
+            if not ok:
+                raise RuntimeError(err_msg)
+
+            speed_factor = 1.0
+            try:
+                speed_pct = int(rate.replace("%", "").replace("+", ""))
+                speed_factor = max(0.5, min(2.0, 1.0 + (speed_pct / 100.0)))
+            except Exception:
+                pass
+            ref_audio = CUSTOM_VOICE_DIR / voice_entry.get("ref_audio", "my_recording.wav")
+            ref_text = voice_entry.get("ref_text", "")
+            custom_tts_timeout = max(900, min(3600, 300 + int(len(script) * 0.8)))
+            syn_ok, syn_err, _ = _F5_WORKER.synthesize(
+                text=script,
+                output_audio=audio_path,
+                output_srt=srt_path,
+                speed=speed_factor,
+                ref_audio=ref_audio,
+                ref_text=ref_text,
+                nfe_step=16,
+                timeout=custom_tts_timeout,
+                cancel_event=cancel_ev,
+            )
+            if not syn_ok:
+                if "f5_tts" in syn_err or "torch" in syn_err or "No module named" in syn_err:
+                    raise RuntimeError(
+                        "检测到当前环境尚未安装专属声音克隆扩展 (PyTorch / F5-TTS)！\n"
+                        "💡 建议在右侧「管理克隆音色 → 扩展引擎」一键安装，或先使用内置标准音色。"
+                    )
+                raise RuntimeError(f"专属音色合成失败: {syn_err[-400:]}")
+        else:
+            _update_render_job(job, stage="tts", stageLabel="1/4 正在合成 AI 语音与时间轴字幕…", progress=18)
+            if voice_entry.get("lang") == "en":
+                edge_tts_text, edge_restore_pairs = script, []
+            else:
+                edge_tts_text, edge_restore_pairs = apply_edge_tts_pronunciation(script)
+            tts_cmd = get_edge_tts_cmd() + [
+                "--voice", voice_entry["voice_id"],
+                "--text", edge_tts_text,
+                "--rate", rate,
+                "--write-media", str(audio_path),
+                "--write-subtitles", str(srt_path)
+            ]
+            try:
+                tts_res = run_tracked_subprocess(tts_cmd, timeout=120, cancel_event=cancel_ev, job_record=job)
+                if tts_res.returncode != 0:
+                    detail = extract_subprocess_error(tts_res.stderr, tts_res.stdout)
+                    raise RuntimeError(f"Edge-TTS 语音合成失败: {detail or '请检查网络连接'}")
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("Edge-TTS 在线语音合成超时（超过 120 秒），请检查网络连接后重试")
+            if edge_restore_pairs and srt_path.exists():
+                restored_srt = restore_srt_after_edge_tts(srt_path.read_text(encoding="utf-8"), edge_restore_pairs)
+                srt_path.write_text(restored_srt, encoding="utf-8")
+
+        _check_cancel()
+        _update_render_job(job, stage="align", stageLabel="2/4 正在执行分镜时间轴硬锚定对齐…", progress=48)
+
+        bilingual_applied = False
+        bilingual_warning = ""
+        use_ass_file = False
+        actual_v_dur = get_video_duration(video_path)
+        vw, vh = get_video_resolution(video_path)
+        align_res = {}
+        req_phases = data.get("phases")
+        bilingual_items = []
+        mux_audio_path = audio_path
+        if srt_path.exists():
+            raw_srt = srt_path.read_text(encoding="utf-8")
+            cleaned_srt = sanitize_srt(raw_srt)
+            srt_path.write_text(cleaned_srt, encoding="utf-8")
+
+            phase_lock = bool(data.get("phaseLock", True))
+            if phase_lock and cleaned_srt.strip():
+                if not isinstance(req_phases, list) or not req_phases:
+                    req_phases = analyze_telemetry_phases(
+                        extract_openscreen_beats(video_path),
+                        actual_v_dur,
+                        video_path=video_path
+                    )
+                align_res = align_tts_to_phases(
+                    audio_path=audio_path,
+                    srt_path=srt_path,
+                    script=script,
+                    phases=req_phases,
+                    total_duration=actual_v_dur,
+                    keep_wav_path=aligned_wav_path,
+                )
+                if align_res.get("aligned"):
+                    cleaned_srt = srt_path.read_text(encoding="utf-8")
+                    if aligned_wav_path.is_file():
+                        mux_audio_path = aligned_wav_path
+
+            _check_cancel()
+            if bilingual_subs and cleaned_srt.strip():
+                _update_render_job(job, stage="translate", stageLabel=f"3/4 正在并发翻译双语字幕 ({target_lang})…", progress=62)
+                bilingual_srt, bilingual_items, bi_warn = translate_srt_bilingual(
+                    cleaned_srt,
+                    target_lang=target_lang,
+                    bilingual_order=bilingual_order
+                )
+                bilingual_warning = bi_warn
+                has_any_trans = any(it.get("secondary") for it in bilingual_items)
+                if has_any_trans:
+                    srt_path.write_text(bilingual_srt, encoding="utf-8")
+                    bilingual_applied = True
+
+        _check_cancel()
+        actual_a_dur = get_video_duration(mux_audio_path)
+
+        raw_blurs = data.get("privacyBlurs") or []
+        blur_zones = []
+        if isinstance(raw_blurs, list):
+            for bz in raw_blurs:
+                try:
+                    b_st = max(0.0, float(bz.get("start", 0)))
+                    b_ed = max(b_st + 0.1, float(bz.get("end", actual_v_dur)))
+                    bx = max(0.0, min(0.98, float(bz.get("x", 0.3))))
+                    by = max(0.0, min(0.98, float(bz.get("y", 0.3))))
+                    bw = max(0.02, min(1.0 - bx, float(bz.get("w", 0.2))))
+                    bh = max(0.02, min(1.0 - by, float(bz.get("h", 0.2))))
+                    blur_zones.append({"start": b_st, "end": b_ed, "x": bx, "y": by, "w": bw, "h": bh})
+                except Exception:
+                    continue
+
+        v_filters = []
+        if hold_last_frame and actual_a_dur > actual_v_dur:
+            pad_dur = round(actual_a_dur - actual_v_dur + 0.5, 2)
+            v_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_dur}")
+
+        dock_pad_filter = ""
+        pad_h = 0
+        if burn_subs and subtitle_dock and vw > 0 and vh > 0:
+            pad_h = compute_dock_height(vh, is_bilingual=bilingual_applied)
+            dock_pad_filter = f"pad={vw}:{vh + pad_h}:0:0:color=#0d1117,drawbox=x=0:y={vh}:w={vw}:h=1:color=white@0.10:t=fill"
+
+        if burn_subs and bilingual_applied and bilingual_items:
+            ass_content = build_bilingual_ass(
+                bilingual_items,
+                font_name=get_subtitle_font(),
+                font_size=font_size,
+                margin_v=max(14, margin_v - 4),
+                dock_mode=subtitle_dock,
+                video_w=vw if subtitle_dock else 0,
+                video_h=vh if subtitle_dock else 0,
+                dock_h=pad_h if subtitle_dock else 0
+            )
+            ass_path.write_text(ass_content, encoding="utf-8")
+            use_ass_file = True
+        elif burn_subs and subtitle_dock and pad_h > 0 and srt_path.exists():
+            single_cues = parse_srt_blocks(srt_path.read_text(encoding="utf-8"))
+            single_items = [
+                {"index": c["index"], "time": c["time"], "primary": c["text"], "secondary": ""}
+                for c in single_cues
+            ]
+            if single_items:
+                ass_content = build_bilingual_ass(
+                    single_items,
+                    font_name=get_subtitle_font(),
+                    font_size=font_size,
+                    margin_v=0,
+                    dock_mode=True,
+                    video_w=vw,
+                    video_h=vh,
+                    dock_h=pad_h
+                )
+                ass_path.write_text(ass_content, encoding="utf-8")
+                use_ass_file = True
+
+        sub_filter_str = ""
+        if burn_subs and use_ass_file and ass_path.exists():
+            escaped_ass = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+            sub_filter_str = f"subtitles='{escaped_ass}'"
+        elif burn_subs and srt_path.exists():
+            escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+            sub_font = get_subtitle_font()
+            if subtitle_dock and dock_pad_filter:
+                dock_fs = round(min(9.8, float(font_size) * 0.92), 1)
+                sub_filter_str = (
+                    f"subtitles='{escaped_srt}':force_style="
+                    f"'Fontname={sub_font},FontSize={dock_fs},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+                    f"BackColour=&H00000000,BorderStyle=1,Outline=0.3,Shadow=0.6,MarginV=8'"
+                )
+            else:
+                sub_filter_str = (
+                    f"subtitles='{escaped_srt}':force_style="
+                    f"'Fontname={sub_font},FontSize={font_size},PrimaryColour=&H00FFFFFF,OutlineColour=&H75000000,"
+                    f"BackColour=&H75000000,BorderStyle=3,Outline=2.5,Shadow=0,MarginV={margin_v}'"
+                )
+
+        enc_name, enc_args = detect_hw_video_encoder()
+        sw_enc_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+
+        def _build_ff_cmd(v_enc_args: list) -> list:
+            if blur_zones:
+                fc_parts = []
+                prev_lbl = "[0:v]"
+                if v_filters:
+                    fc_parts.append(f"{prev_lbl}{','.join(v_filters)}[vbase]")
+                    prev_lbl = "[vbase]"
+                for b_i, bz in enumerate(blur_zones):
+                    en = f"between(t,{bz['start']:.2f},{bz['end']:.2f})"
+                    fc_parts.append(f"{prev_lbl}split[bm{b_i}][bc{b_i}]")
+                    fc_parts.append(
+                        f"[bc{b_i}]crop=iw*{bz['w']:.4f}:ih*{bz['h']:.4f}:iw*{bz['x']:.4f}:ih*{bz['y']:.4f},gblur=sigma=24[bl{b_i}]"
+                    )
+                    next_lbl = f"[vb{b_i}]"
+                    fc_parts.append(
+                        f"[bm{b_i}][bl{b_i}]overlay=W*{bz['x']:.4f}:H*{bz['y']:.4f}:enable='{en}'{next_lbl}"
+                    )
+                    prev_lbl = next_lbl
+                tail_filters = [f for f in (dock_pad_filter, sub_filter_str) if f]
+                if tail_filters:
+                    fc_parts.append(f"{prev_lbl}{','.join(tail_filters)}[vout]")
+                    prev_lbl = "[vout]"
+                return [
+                    "ffmpeg", "-y",
+                    "-i", str(video_path),
+                    "-i", str(mux_audio_path),
+                    "-filter_complex", ";".join(fc_parts),
+                    "-map", prev_lbl,
+                    "-map", "1:a:0",
+                    *v_enc_args,
+                    "-c:a", "aac", "-b:a", "192k", "-af", "apad",
+                    "-movflags", "+faststart",
+                    "-shortest",
+                    str(final_video)
+                ]
+            local_vf = list(v_filters)
+            if dock_pad_filter:
+                local_vf.append(dock_pad_filter)
+            if sub_filter_str:
+                local_vf.append(sub_filter_str)
+            combined_vf = ",".join(local_vf)
+            if combined_vf:
+                return [
+                    "ffmpeg", "-y",
+                    "-i", str(video_path),
+                    "-i", str(mux_audio_path),
+                    "-vf", combined_vf,
+                    *v_enc_args,
+                    "-c:a", "aac", "-b:a", "192k", "-af", "apad",
+                    "-movflags", "+faststart",
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-shortest",
+                    str(final_video)
+                ]
+            return [
+                "ffmpeg", "-y",
+                "-i", str(video_path),
+                "-i", str(mux_audio_path),
+                "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "192k", "-af", "apad",
+                "-movflags", "+faststart",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-shortest",
+                str(final_video)
+            ]
+
+        is_stream_copy = (not blur_zones and not v_filters and not dock_pad_filter and not sub_filter_str)
+        used_encoder = "copy" if is_stream_copy else enc_name
+        _update_render_job(
+            job,
+            stage="render",
+            stageLabel=f"4/4 正在压制最终成片（编码器：{used_encoder}）…",
+            progress=76,
+            encoder=used_encoder,
+        )
+
+        ff_timeout = max(600, min(2400, int(max(actual_v_dur, actual_a_dur) * 3.5)))
+        ff_cmd = _build_ff_cmd(enc_args)
+        try:
+            ff_res = run_tracked_subprocess(ff_cmd, timeout=ff_timeout, cancel_event=cancel_ev, job_record=job)
+            if ff_res.returncode != 0 and not is_stream_copy and enc_name != "libx264":
+                # 硬件编码失败自动无感回退 libx264，保障 100% 出片成功率
+                used_encoder = "libx264"
+                _update_render_job(job, stageLabel="4/4 硬件编码回退为 libx264 渲染中…", encoder=used_encoder)
+                ff_res = run_tracked_subprocess(_build_ff_cmd(sw_enc_args), timeout=ff_timeout, cancel_event=cancel_ev, job_record=job)
+            if ff_res.returncode != 0:
+                detail = extract_subprocess_error(ff_res.stderr, ff_res.stdout)
+                raise RuntimeError(f"FFmpeg 视频渲染失败: {detail or '请检查视频文件完整性'}")
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"FFmpeg 视频渲染合成超时（超过 {ff_timeout} 秒）")
+
+        phase_metrics = align_res.get("phase_metrics") or []
+        check_grid_path = OUTPUT_DIR / f"checkgrid_{ts}.jpg"
+        proj_json_path = OUTPUT_DIR / f"project_{ts}.json"
+        has_grid_task = bool(phase_metrics)
+
+        proj_snapshot = {
+            "runId": ts,
+            "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "videoPath": str(video_path),
+            "videoName": video_path.name,
+            "finalVideoPath": str(final_video),
+            "finalVideoUrl": f"/media?path={urllib.parse.quote(str(final_video))}",
+            "audioUrl": f"/media?path={urllib.parse.quote(str(audio_path))}",
+            "srtUrl": f"/media?path={urllib.parse.quote(str(srt_path))}",
+            "gridUrl": "",
+            "script": script,
+            "voiceKey": voice_id,
+            "rate": rate,
+            "burnSubs": burn_subs,
+            "bilingualSubs": bilingual_subs,
+            "targetLang": target_lang,
+            "bilingualOrder": bilingual_order,
+            "phases": req_phases if isinstance(req_phases, list) else [],
+            "privacyBlurs": blur_zones,
+            "phaseMetrics": phase_metrics
+        }
+        try:
+            atomic_write_json(proj_json_path, proj_snapshot)
+        except Exception:
+            pass
+
+        resp = {
+            "success": True,
+            "videoUrl": f"/media?path={urllib.parse.quote(str(final_video))}",
+            "videoName": final_video.name,
+            "audioUrl": f"/media?path={urllib.parse.quote(str(audio_path))}",
+            "srtUrl": f"/media?path={urllib.parse.quote(str(srt_path))}",
+            "gridUrl": "",
+            "gridPending": has_grid_task,
+            "encoder": used_encoder,
+            "phaseMetrics": phase_metrics,
+            "bilingualApplied": bilingual_applied,
+            "bilingualWarning": bilingual_warning,
+        }
+        _update_render_job(
+            job,
+            status="done",
+            stage="done",
+            stageLabel="成片已生成",
+            progress=100,
+            finishedAt=time.monotonic(),
+            result=resp,
+            encoder=used_encoder,
+        )
+
+        # 后台异步生成巡检九宫格，不阻塞成片立即可播
+        if has_grid_task:
+            def _bg_grid():
+                try:
+                    grid_res = generate_sync_check_grid(final_video, phase_metrics, check_grid_path)
+                    g_url = f"/media?path={urllib.parse.quote(str(check_grid_path))}" if grid_res.get("generated") else ""
+                    with RENDER_JOBS_LOCK:
+                        if job.get("result"):
+                            job["result"]["gridUrl"] = g_url
+                            job["result"]["gridPending"] = False
+                    if g_url:
+                        proj_snapshot["gridUrl"] = g_url
+                        atomic_write_json(proj_json_path, proj_snapshot)
+                except Exception:
+                    with RENDER_JOBS_LOCK:
+                        if job.get("result"):
+                            job["result"]["gridPending"] = False
+            threading.Thread(target=_bg_grid, name=f"grid-{job['id']}", daemon=True).start()
+    except JobCancelledError:
+        _update_render_job(
+            job,
+            status="cancelled",
+            stage="cancelled",
+            stageLabel="渲染已取消",
+            finishedAt=time.monotonic(),
+            error="用户已取消渲染",
+        )
+    except Exception as e:
+        _update_render_job(
+            job,
+            status="error",
+            stage="error",
+            stageLabel="渲染失败",
+            finishedAt=time.monotonic(),
+            error=str(e),
+        )
+    finally:
+        if aligned_wav_path and aligned_wav_path.exists():
+            aligned_wav_path.unlink(missing_ok=True)
+        with RENDER_JOBS_LOCK:
+            if _ACTIVE_RENDER_JOB_ID == job["id"]:
+                _ACTIVE_RENDER_JOB_ID = None
+        job["done_event"].set()
+
+
+def start_render_job(data: dict) -> dict:
+    global _ACTIVE_RENDER_JOB_ID
+    with RENDER_JOBS_LOCK:
+        if _ACTIVE_RENDER_JOB_ID:
+            cur = RENDER_JOBS.get(_ACTIVE_RENDER_JOB_ID)
+            if cur and cur["status"] == "running":
+                raise RuntimeError("当前已有成片正在渲染中，请等待完成或先点击「取消渲染」。")
+        job_id = f"job_{uuid.uuid4().hex[:10]}"
+        job = {
+            "id": job_id,
+            "status": "running",
+            "stage": "init",
+            "stageLabel": "准备渲染任务…",
+            "progress": 5,
+            "startedAt": time.monotonic(),
+            "finishedAt": None,
+            "encoder": "",
+            "result": None,
+            "error": "",
+            "cancel_event": threading.Event(),
+            "done_event": threading.Event(),
+            "active_proc": None,
+        }
+        RENDER_JOBS[job_id] = job
+        RENDER_JOBS.move_to_end(job_id)
+        while len(RENDER_JOBS) > 40:
+            RENDER_JOBS.popitem(last=False)
+        _ACTIVE_RENDER_JOB_ID = job_id
+
+    threading.Thread(
+        target=_execute_render_job,
+        args=(job, dict(data)),
+        name=f"render-{job_id}",
+        daemon=True,
+    ).start()
+    return job
 
 def sanitize_srt(raw_text: str) -> str:
     """保证 SRT 格式纯净：精确递增编号、严谨时间戳、彻底剔除多余数字或空行"""
@@ -4149,6 +5207,23 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             }, ensure_ascii=False).encode("utf-8"))
             return
 
+        elif path == "/api/jobs":
+            job_id = query.get("id", [""])[0]
+            with RENDER_JOBS_LOCK:
+                job = RENDER_JOBS.get(job_id) if job_id else None
+                payload = _serialize_render_job(job) if job else None
+            if not payload:
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": "未找到指定渲染任务"}, ensure_ascii=False).encode("utf-8"))
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "job": payload}, ensure_ascii=False).encode("utf-8"))
+            return
+
         elif path == "/api/beats":
             video_path = query.get("video", [""])[0]
             override_proj = query.get("project", [""])[0]
@@ -4163,8 +5238,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 if handoff_path and os.path.exists(handoff_path):
                     beats, match_info = extract_beats_from_handoff(Path(handoff_path), v_path)
                 if not match_info.get("handoff"):
-                    beats = extract_openscreen_beats(v_path, override_proj)
-                    _, _, match_info = find_matching_openscreen_project(v_path, override_proj)
+                    beats, match_info = extract_openscreen_beats_with_info(v_path, override_proj)
                 phases = analyze_telemetry_phases(beats, total_dur, video_path=v_path)
 
             avail_projs = list_available_openscreen_projects()
@@ -4201,6 +5275,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         elif path == "/api/recordings":
             recordings = []
             seen_paths = set()
+            # 【V4.0】单次构建缓存工程索引，所有 export-*.mp4 复用同一份索引，复杂度 O(N×M) -> O(N+M)
+            project_index = build_openscreen_project_index()
 
             # 1. 扫描 Downloads 目录中 OpenScreen 导出的带运镜动效成片 (export-*.mp4)
             if DOWNLOADS_DIR.exists():
@@ -4211,7 +5287,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     mins, secs = int(dur // 60), int(dur % 60)
                     dur_text = f"{mins}分{secs}秒" if mins > 0 else f"{secs}秒"
                     size_mb = round(f.stat().st_size / (1024 * 1024), 1)
-                    _, _, m_info = find_matching_openscreen_project(f)
+                    _, _, m_info = find_matching_openscreen_project(f, project_index=project_index)
                     recordings.append({
                         "name": f.name,
                         "path": resolved,
@@ -4385,6 +5461,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             length = 0
         if length <= 0:
             return {}
+        if length > MAX_JSON_BODY_BYTES:
+            raise ValueError(f"请求体过大（超过 {MAX_JSON_BODY_BYTES // (1024 * 1024)} MB 上限）")
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {}
@@ -4730,375 +5808,58 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"success": True, "script": trimmed}, ensure_ascii=False).encode("utf-8"))
                 return
 
+            elif path == "/api/jobs/cancel":
+                data = self._read_json_body()
+                job_id = str(data.get("id") or "").strip()
+                with RENDER_JOBS_LOCK:
+                    job = RENDER_JOBS.get(job_id) if job_id else None
+                if not job:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": False, "error": "未找到指定渲染任务"}, ensure_ascii=False).encode("utf-8"))
+                    return
+                job["cancel_event"].set()
+                active_p = job.get("active_proc")
+                if active_p:
+                    terminate_process_tree(active_p)
+                if job.get("stage") == "tts":
+                    _F5_WORKER.stop()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True}, ensure_ascii=False).encode("utf-8"))
+                return
+
             elif path == "/api/generate":
                 data = self._read_json_body()
                 raw_vpath = str(data.get("videoPath") or "").strip()
                 if not raw_vpath or not os.path.exists(raw_vpath):
                     raise ValueError("未找到指定的源录屏视频文件，请重新选择视频")
-                video_path = Path(raw_vpath)
-                script = str(data.get("script") or "").strip()
-                if not script:
+                if not str(data.get("script") or "").strip():
                     raise ValueError("解说词台词不能为空")
-                voice_id = str(data.get("voice") or "xiaoxiao")
-                rate = str(data.get("rate") or "+0%")
-                burn_subs = bool(data.get("burnSubtitles", True))
-                subtitle_dock = bool(data.get("subtitleDock", False))
-                hold_last_frame = bool(data.get("holdLastFrame", True))
-                bilingual_subs = bool(data.get("bilingualSubtitles", False))
-                target_lang = str(data.get("targetLanguage") or "English").strip() or "English"
-                bilingual_order = str(data.get("bilingualOrder") or "orig_top").strip()
 
-                all_v = get_all_voices()
-                voice_entry = next((v for v in all_v if v["id"] == voice_id), all_v[0])
+                job = start_render_job(data)
+                if bool(data.get("asyncMode", False)):
+                    self.send_response(202)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "success": True,
+                        "async": True,
+                        "jobId": job["id"],
+                    }, ensure_ascii=False).encode("utf-8"))
+                    return
 
-                ts = f"{int(time.time() * 1000)}_{os.getpid()}"
-                prefix = OUTPUT_DIR / f"tutorial_{ts}"
-                audio_path = prefix.with_suffix(".mp3")
-                srt_path = prefix.with_suffix(".srt")
-                ass_path = prefix.with_suffix(".ass")
-                final_video = prefix.with_name(f"tutorial_{ts}_final.mp4")
-
-                font_size = safe_duration(data.get("fontSize"), 10.5)
-                margin_v = 22 if font_size <= 11.5 else 26
-
-                if not shutil.which("ffmpeg"):
-                    raise RuntimeError(
-                        "系统未检测到 FFmpeg 核心工具！音视频合成与字幕压制需要 FFmpeg。\n"
-                        "👉 Windows: 打开终端运行 `winget install Gyan.FFmpeg`\n"
-                        "👉 macOS: 终端运行 `brew install ffmpeg`\n"
-                        "安装完成后重新点击导出成片即可！"
-                    )
-
-                if voice_entry.get("type") == "custom":
-                    ok, err_msg = check_custom_tts_available()
-                    if not ok:
-                        raise RuntimeError(err_msg)
-
-                    # 专属克隆音色：调用 custom_voice_tts.py
-                    speed_factor = 1.0
-                    try:
-                        speed_pct = int(rate.replace("%", "").replace("+", ""))
-                        speed_factor = max(0.5, min(2.0, 1.0 + (speed_pct / 100.0)))
-                    except Exception:
-                        pass
-                    custom_runner = BASE_DIR / "custom_voice_tts.py"
-                    ref_audio = CUSTOM_VOICE_DIR / voice_entry.get("ref_audio", "my_recording.wav")
-                    ref_text = voice_entry.get("ref_text", "")
-                    py_bin = get_custom_tts_python()
-                    cmd = [
-                        py_bin, str(custom_runner),
-                        "--text", script,
-                        "--output-audio", str(audio_path),
-                        "--output-srt", str(srt_path),
-                        "--speed", str(speed_factor),
-                        "--ref-audio", str(ref_audio),
-                        "--ref-text", ref_text
-                    ]
-                    custom_tts_timeout = max(900, min(3600, 300 + int(len(script) * 0.8)))
-                    try:
-                        run_res = subprocess.run(cmd, env=get_custom_tts_env(), capture_output=True, text=True, timeout=custom_tts_timeout)
-                    except subprocess.TimeoutExpired:
-                        raise RuntimeError(f"专属音色神经推理超时（超过 {custom_tts_timeout} 秒），请检查运行日志或切换内置标准音色")
-                    if run_res.returncode != 0:
-                        err_msg = run_res.stderr.strip()
-                        if "f5_tts" in err_msg or "torch" in err_msg or "No module named" in err_msg:
-                            raise RuntimeError(
-                                "检测到当前环境尚未安装专属声音克隆扩展 (PyTorch / F5-TTS)！\n"
-                                "💡 建议直接在左侧选用【晓晓】、【云希】等 7 款内置标准音色（开箱即用，0 门槛秒出片）；\n"
-                                "或执行 `pip install f5-tts soundfile` 安装克隆扩展。"
-                            )
-                        else:
-                            raise RuntimeError(f"专属音色合成失败: {err_msg[-400:]}")
-                else:
-                    # 1. 跑 Edge-TTS 生成音频与干净字幕（中文音色发声前应用多音字纠偏，生成后将 SRT 还原为原始正确汉字）
-                    if voice_entry.get("lang") == "en":
-                        edge_tts_text, edge_restore_pairs = script, []
-                    else:
-                        edge_tts_text, edge_restore_pairs = apply_edge_tts_pronunciation(script)
-                    tts_cmd = get_edge_tts_cmd() + [
-                        "--voice", voice_entry["voice_id"],
-                        "--text", edge_tts_text,
-                        "--rate", rate,
-                        "--write-media", str(audio_path),
-                        "--write-subtitles", str(srt_path)
-                    ]
-                    try:
-                        subprocess.run(tts_cmd, check=True, timeout=120)
-                    except subprocess.TimeoutExpired:
-                        raise RuntimeError("Edge-TTS 在线语音合成超时（超过 120 秒），请检查网络连接后重试")
-                    if edge_restore_pairs and srt_path.exists():
-                        restored_srt = restore_srt_after_edge_tts(srt_path.read_text(encoding="utf-8"), edge_restore_pairs)
-                        srt_path.write_text(restored_srt, encoding="utf-8")
-
-                # 2. 净化 SRT 格式并执行【V3.0+ 分镜级时间轴硬锚定】，彻底消除滚雪球抢跑/延后
-                bilingual_applied = False
-                bilingual_warning = ""
-                use_ass_file = False
-                actual_v_dur = get_video_duration(video_path)
-                vw, vh = get_video_resolution(video_path)
-                align_res = {}
-                req_phases = data.get("phases")
-                bilingual_items = []
-                if srt_path.exists():
-                    raw_srt = srt_path.read_text(encoding="utf-8")
-                    cleaned_srt = sanitize_srt(raw_srt)
-                    srt_path.write_text(cleaned_srt, encoding="utf-8")
-
-                    phase_lock = bool(data.get("phaseLock", True))
-                    if phase_lock and cleaned_srt.strip():
-                        if not isinstance(req_phases, list) or not req_phases:
-                            req_phases = analyze_telemetry_phases(
-                                extract_openscreen_beats(video_path),
-                                actual_v_dur,
-                                video_path=video_path
-                            )
-                        align_res = align_tts_to_phases(
-                            audio_path=audio_path,
-                            srt_path=srt_path,
-                            script=script,
-                            phases=req_phases,
-                            total_duration=actual_v_dur
-                        )
-                        if align_res.get("aligned"):
-                            cleaned_srt = srt_path.read_text(encoding="utf-8")
-
-                    # 2.5 若开启双语字幕，调用当前绑定的 AI 大模型生成双语 SRT 与分级排版 ASS
-                    if bilingual_subs and cleaned_srt.strip():
-                        bilingual_srt, bilingual_items, bi_warn = translate_srt_bilingual(
-                            cleaned_srt,
-                            target_lang=target_lang,
-                            bilingual_order=bilingual_order
-                        )
-                        bilingual_warning = bi_warn
-                        has_any_trans = any(it.get("secondary") for it in bilingual_items)
-                        if has_any_trans:
-                            srt_path.write_text(bilingual_srt, encoding="utf-8")
-                            bilingual_applied = True
-
-                # 3. 计算物理音画时长与画面末尾定格延长保底 (杜绝配音未完画面被切断)
-                actual_v_dur = get_video_duration(video_path)
-                actual_a_dur = get_video_duration(audio_path)
-
-                # 解析【V3.2 区间隐私高斯模糊】规则（归一化坐标 0~1：x, y, w, h, start, end）
-                raw_blurs = data.get("privacyBlurs") or []
-                blur_zones = []
-                if isinstance(raw_blurs, list):
-                    for bz in raw_blurs:
-                        try:
-                            b_st = max(0.0, float(bz.get("start", 0)))
-                            b_ed = max(b_st + 0.1, float(bz.get("end", actual_v_dur)))
-                            bx = max(0.0, min(0.98, float(bz.get("x", 0.3))))
-                            by = max(0.0, min(0.98, float(bz.get("y", 0.3))))
-                            bw = max(0.02, min(1.0 - bx, float(bz.get("w", 0.2))))
-                            bh = max(0.02, min(1.0 - by, float(bz.get("h", 0.2))))
-                            blur_zones.append({"start": b_st, "end": b_ed, "x": bx, "y": by, "w": bw, "h": bh})
-                        except Exception:
-                            continue
-
-                v_filters = []
-                if hold_last_frame and actual_a_dur > actual_v_dur:
-                    pad_dur = round(actual_a_dur - actual_v_dur + 0.5, 2)
-                    v_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_dur}")
-
-                # 【V3.6 瘦身独立字幕槽 (96px 双语 / 64px 单语 + 1px 微分隔线 + 1:1 真实像素垂直居中，零遮挡且不空旷)】
-                dock_pad_filter = ""
-                pad_h = 0
-                if burn_subs and subtitle_dock and vw > 0 and vh > 0:
-                    pad_h = compute_dock_height(vh, is_bilingual=bilingual_applied)
-                    dock_pad_filter = f"pad={vw}:{vh + pad_h}:0:0:color=#0d1117,drawbox=x=0:y={vh}:w={vw}:h=1:color=white@0.10:t=fill"
-
-                # 生成 ASS（双语模式 或 独立字幕槽单语模式均统一走 ASS 精确排版与垂直居中）
-                if burn_subs and bilingual_applied and bilingual_items:
-                    ass_content = build_bilingual_ass(
-                        bilingual_items,
-                        font_name=get_subtitle_font(),
-                        font_size=font_size,
-                        margin_v=max(14, margin_v - 4),
-                        dock_mode=subtitle_dock,
-                        video_w=vw if subtitle_dock else 0,
-                        video_h=vh if subtitle_dock else 0,
-                        dock_h=pad_h if subtitle_dock else 0
-                    )
-                    ass_path.write_text(ass_content, encoding="utf-8")
-                    use_ass_file = True
-                elif burn_subs and subtitle_dock and pad_h > 0 and srt_path.exists():
-                    single_cues = parse_srt_blocks(srt_path.read_text(encoding="utf-8"))
-                    single_items = [
-                        {"index": c["index"], "time": c["time"], "primary": c["text"], "secondary": ""}
-                        for c in single_cues
-                    ]
-                    if single_items:
-                        ass_content = build_bilingual_ass(
-                            single_items,
-                            font_name=get_subtitle_font(),
-                            font_size=font_size,
-                            margin_v=0,
-                            dock_mode=True,
-                            video_w=vw,
-                            video_h=vh,
-                            dock_h=pad_h
-                        )
-                        ass_path.write_text(ass_content, encoding="utf-8")
-                        use_ass_file = True
-
-                # FFmpeg 压制合成 (双语优先使用分级排版 ASS；单语保持紧凑黑底或纯净字幕槽样式)
-                sub_filter_str = ""
-                if burn_subs and use_ass_file and ass_path.exists():
-                    escaped_ass = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-                    sub_filter_str = f"subtitles='{escaped_ass}'"
-                elif burn_subs and srt_path.exists():
-                    escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-                    sub_font = get_subtitle_font()
-                    if subtitle_dock and dock_pad_filter:
-                        dock_fs = round(min(9.8, float(font_size) * 0.92), 1)
-                        sub_filter_str = (
-                            f"subtitles='{escaped_srt}':force_style="
-                            f"'Fontname={sub_font},FontSize={dock_fs},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-                            f"BackColour=&H00000000,BorderStyle=1,Outline=0.3,Shadow=0.6,MarginV=8'"
-                        )
-                    else:
-                        sub_filter_str = (
-                            f"subtitles='{escaped_srt}':force_style="
-                            f"'Fontname={sub_font},FontSize={font_size},PrimaryColour=&H00FFFFFF,OutlineColour=&H75000000,"
-                            f"BackColour=&H75000000,BorderStyle=3,Outline=2.5,Shadow=0,MarginV={margin_v}'"
-                        )
-
-                if blur_zones:
-                    # 使用 filter_complex 串联任意个区间局部高斯模糊 -> 底部外扩字幕槽 -> 字幕烧录（单次压制无损画质）
-                    fc_parts = []
-                    prev_lbl = "[0:v]"
-                    if v_filters:
-                        fc_parts.append(f"{prev_lbl}{','.join(v_filters)}[vbase]")
-                        prev_lbl = "[vbase]"
-                    for b_i, bz in enumerate(blur_zones):
-                        en = f"between(t,{bz['start']:.2f},{bz['end']:.2f})"
-                        fc_parts.append(f"{prev_lbl}split[bm{b_i}][bc{b_i}]")
-                        fc_parts.append(
-                            f"[bc{b_i}]crop=iw*{bz['w']:.4f}:ih*{bz['h']:.4f}:iw*{bz['x']:.4f}:ih*{bz['y']:.4f},gblur=sigma=24[bl{b_i}]"
-                        )
-                        next_lbl = f"[vb{b_i}]"
-                        fc_parts.append(
-                            f"[bm{b_i}][bl{b_i}]overlay=W*{bz['x']:.4f}:H*{bz['y']:.4f}:enable='{en}'{next_lbl}"
-                        )
-                        prev_lbl = next_lbl
-                    tail_filters = [f for f in (dock_pad_filter, sub_filter_str) if f]
-                    if tail_filters:
-                        fc_parts.append(f"{prev_lbl}{','.join(tail_filters)}[vout]")
-                        prev_lbl = "[vout]"
-                    ff_cmd = [
-                        "ffmpeg", "-y",
-                        "-i", str(video_path),
-                        "-i", str(audio_path),
-                        "-filter_complex", ";".join(fc_parts),
-                        "-map", prev_lbl,
-                        "-map", "1:a:0",
-                        "-c:v", "libx264",
-                        "-preset", "veryfast",
-                        "-crf", "20",
-                        "-c:a", "aac",
-                        "-b:a", "192k",
-                        "-af", "apad",
-                        "-shortest",
-                        str(final_video)
-                    ]
-                else:
-                    if dock_pad_filter:
-                        v_filters.append(dock_pad_filter)
-                    if sub_filter_str:
-                        v_filters.append(sub_filter_str)
-                    combined_vf = ",".join(v_filters)
-                    if combined_vf:
-                        ff_cmd = [
-                            "ffmpeg", "-y",
-                            "-i", str(video_path),
-                            "-i", str(audio_path),
-                            "-vf", combined_vf,
-                            "-c:v", "libx264",
-                            "-preset", "veryfast",
-                            "-crf", "20",
-                            "-c:a", "aac",
-                            "-b:a", "192k",
-                            "-af", "apad",
-                            "-map", "0:v:0",
-                            "-map", "1:a:0",
-                            "-shortest",
-                            str(final_video)
-                        ]
-                    else:
-                        ff_cmd = [
-                            "ffmpeg", "-y",
-                            "-i", str(video_path),
-                            "-i", str(audio_path),
-                            "-c:v", "copy",
-                            "-c:a", "aac",
-                            "-af", "apad",
-                            "-map", "0:v:0",
-                            "-map", "1:a:0",
-                            "-shortest",
-                            str(final_video)
-                        ]
-
-                ff_timeout = max(600, min(2400, int(max(actual_v_dur, actual_a_dur) * 3.5)))
-                try:
-                    subprocess.run(ff_cmd, check=True, timeout=ff_timeout)
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError(f"FFmpeg 视频渲染合成超时（超过 {ff_timeout} 秒）")
-
-                # 4. 【V3.2 导出后音画卡点自检报告 & 分镜九宫格拼图】
-                phase_metrics = align_res.get("phase_metrics") or []
-                check_grid_path = OUTPUT_DIR / f"checkgrid_{ts}.jpg"
-                grid_url = ""
-                if phase_metrics:
-                    grid_res = generate_sync_check_grid(final_video, phase_metrics, check_grid_path)
-                    if grid_res.get("generated"):
-                        grid_url = f"/media?path={urllib.parse.quote(str(check_grid_path))}"
-
-                # 5. 【V3.2 历史项目快照持久化】便于工作台左上角一键回载复现现场
-                try:
-                    proj_snapshot = {
-                        "runId": ts,
-                        "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        "videoPath": str(video_path),
-                        "videoName": video_path.name,
-                        "finalVideoPath": str(final_video),
-                        "finalVideoUrl": f"/media?path={urllib.parse.quote(str(final_video))}",
-                        "audioUrl": f"/media?path={urllib.parse.quote(str(audio_path))}",
-                        "srtUrl": f"/media?path={urllib.parse.quote(str(srt_path))}",
-                        "gridUrl": grid_url,
-                        "script": script,
-                        "voiceKey": voice_id,
-                        "rate": rate,
-                        "burnSubs": burn_subs,
-                        "bilingualSubs": bilingual_subs,
-                        "targetLang": target_lang,
-                        "bilingualOrder": bilingual_order,
-                        "phases": req_phases if isinstance(req_phases, list) else [],
-                        "privacyBlurs": blur_zones,
-                        "phaseMetrics": phase_metrics
-                    }
-                    (OUTPUT_DIR / f"project_{ts}.json").write_text(
-                        json.dumps(proj_snapshot, ensure_ascii=False, indent=2),
-                        encoding="utf-8"
-                    )
-                except Exception:
-                    pass
-
-                resp = {
-                    "success": True,
-                    "videoUrl": f"/media?path={urllib.parse.quote(str(final_video))}",
-                    "videoName": final_video.name,
-                    "audioUrl": f"/media?path={urllib.parse.quote(str(audio_path))}",
-                    "srtUrl": f"/media?path={urllib.parse.quote(str(srt_path))}",
-                    "gridUrl": grid_url,
-                    "phaseMetrics": phase_metrics,
-                    "bilingualApplied": bilingual_applied,
-                    "bilingualWarning": bilingual_warning
-                }
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
-                return
+                # 兼容非异步客户端（如脚本/外部调用）：等待同一个任务执行完并返回原格式
+                job["done_event"].wait()
+                if job["status"] == "done" and job.get("result"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(job["result"], ensure_ascii=False).encode("utf-8"))
+                    return
+                raise RuntimeError(job.get("error") or "渲染未完成")
             else:
                 self.send_error(404, "Endpoint Not Found")
         except Exception as e:
@@ -5106,6 +5867,12 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(json.dumps({"success": False, "error": str(e), "message": str(e)}, ensure_ascii=False).encode("utf-8"))
+
+
+class StudioHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
 
 def main():
     target_port = PORT
@@ -5133,12 +5900,12 @@ def main():
     actual_port = target_port
 
     if target_port == 0:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), WorkbenchHandler)
+        server = StudioHTTPServer(("127.0.0.1", 0), WorkbenchHandler)
         actual_port = server.server_address[1]
     else:
         for p in range(target_port, target_port + 20):
             try:
-                server = ThreadingHTTPServer(("127.0.0.1", p), WorkbenchHandler)
+                server = StudioHTTPServer(("127.0.0.1", p), WorkbenchHandler)
                 actual_port = p
                 break
             except OSError:
@@ -5147,6 +5914,18 @@ def main():
     if not server:
         print(f"❌ 错误: 端口 {target_port}~{target_port+19} 均被占用，请指定其他可用端口。", flush=True)
         sys.exit(1)
+
+    def _graceful_exit(_signum, _frame):
+        cleanup_all_subprocesses()
+        os._exit(0)
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, _graceful_exit)
+            except Exception:
+                pass
 
     url = f"http://127.0.0.1:{actual_port}"
     print(f"STUDIO_READY {url}", flush=True)
@@ -5170,6 +5949,8 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n工作台已停止。", flush=True)
+    finally:
+        cleanup_all_subprocesses()
 
 if __name__ == "__main__":
     main()

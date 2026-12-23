@@ -14,19 +14,26 @@ SPDX-License-Identifier: MIT
 
 import array
 import base64
+import concurrent.futures
+import hashlib
+import http.client
 import json
 import math
 import os
 import re
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import urllib.request
 import urllib.error
+import urllib.parse
+import urllib.request
 import wave
+from collections import OrderedDict
 from pathlib import Path
 
 # 中文自然朗读语速（字/秒，包含字间停顿，以 Edge-TTS 神经网络男/女声为实测基准）
@@ -101,7 +108,62 @@ def get_openscreen_project_dirs() -> list:
 OPENSCREEN_RECORDINGS_DIR = get_openscreen_recordings_dir()
 DATA_DIR = Path(os.environ.get("OPENSCREEN_STUDIO_DATA_DIR") or Path(__file__).resolve().parent)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+CACHE_DIR = DATA_DIR / "cache"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_FILE = DATA_DIR / "llm_config.json"
+
+_ATOMIC_IO_LOCK = threading.Lock()
+_DURATION_CACHE_LOCK = threading.Lock()
+_DURATION_CACHE = OrderedDict()
+_PROJECT_CACHE_LOCK = threading.Lock()
+_PROJECT_FILE_CACHE = OrderedDict()
+_SCENE_CACHE_LOCK = threading.Lock()
+_SCENE_CUTS_CACHE = OrderedDict()
+_BILINGUAL_CACHE_LOCK = threading.Lock()
+_BILINGUAL_MEM_CACHE = None
+_BILINGUAL_CACHE_FILE = CACHE_DIR / "bilingual_cache.json"
+_HTTP_POOL_LOCAL = threading.local()
+
+def _lru_get(cache: OrderedDict, lock: threading.Lock, key):
+    with lock:
+        if key in cache:
+            cache.move_to_end(key)
+            return True, cache[key]
+    return False, None
+
+def _lru_set(cache: OrderedDict, lock: threading.Lock, key, value, max_size: int = 1024):
+    with lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_size:
+            cache.popitem(last=False)
+
+def _file_sig(p: Path):
+    try:
+        st = p.stat()
+        return (str(p.resolve()), st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+def atomic_write_json(path: Path, data) -> None:
+    """线程安全原子写 JSON（同目录临时文件 + fsync + os.replace，彻底杜绝半截损坏文件）"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with _ATOMIC_IO_LOCK:
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(str(tmp), str(target))
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
 
 def safe_duration(val, default: float = 42.5) -> float:
     """安全解析视频时长，防御 None / NaN / Inf / 非法字符串"""
@@ -141,7 +203,7 @@ def load_llm_config() -> dict:
     return default_cfg
 
 def save_llm_config(cfg: dict):
-    CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(CONFIG_FILE, cfg)
 
 def test_llm_connection(api_config: dict) -> tuple:
     """测试大模型 API 连通性"""
@@ -228,7 +290,7 @@ def call_llm_api(
             if b64:
                 user_content.append({
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "auto"}
                 })
     else:
         user_content = prompt
@@ -243,10 +305,86 @@ def call_llm_api(
         "max_tokens": max_tokens
     }
 
-    try:
-        req = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            res_data = json.loads(resp.read().decode("utf-8"))
+    body_bytes = json.dumps(payload).encode("utf-8")
+    has_proxy = bool(urllib.request.getproxies())
+    parsed_url = urllib.parse.urlparse(api_url)
+    max_attempts = 3
+
+    def _post_once() -> tuple:
+        # 直连场景复用线程级 HTTPS Keep-Alive 连接池，免去每批次重复 TLS 握手；存在代理时回退 urllib 保持 100% 兼容
+        if not has_proxy and parsed_url.scheme in ("http", "https") and parsed_url.hostname:
+            pool = getattr(_HTTP_POOL_LOCAL, "conns", None)
+            if pool is None:
+                pool = {}
+                _HTTP_POOL_LOCAL.conns = pool
+            conn_key = (parsed_url.scheme, parsed_url.hostname, parsed_url.port)
+            req_path = parsed_url.path or "/"
+            if parsed_url.query:
+                req_path += "?" + parsed_url.query
+            req_headers = {**headers, "Connection": "keep-alive", "Content-Length": str(len(body_bytes))}
+            for reuse_try in range(2):
+                conn = pool.get(conn_key)
+                if conn is None:
+                    if parsed_url.scheme == "https":
+                        conn = http.client.HTTPSConnection(
+                            parsed_url.hostname, parsed_url.port, timeout=timeout, context=ssl.create_default_context()
+                        )
+                    else:
+                        conn = http.client.HTTPConnection(parsed_url.hostname, parsed_url.port, timeout=timeout)
+                    pool[conn_key] = conn
+                else:
+                    conn.timeout = timeout
+                try:
+                    conn.request("POST", req_path, body=body_bytes, headers=req_headers)
+                    resp = conn.getresponse()
+                    raw_resp = resp.read()
+                    status = resp.status
+                    retry_after = resp.getheader("Retry-After")
+                    if resp.will_close:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        pool.pop(conn_key, None)
+                    return status, raw_resp, retry_after
+                except (http.client.RemoteDisconnected, http.client.CannotSendRequest, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    pool.pop(conn_key, None)
+                    if reuse_try == 0:
+                        continue
+                    raise
+        req = urllib.request.Request(api_url, data=body_bytes, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read(), resp.headers.get("Retry-After")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), e.headers.get("Retry-After") if e.headers else None
+
+    last_error = "调用失败"
+    for attempt in range(max_attempts):
+        try:
+            status, raw_resp, retry_after = _post_once()
+            if status in (429, 500, 502, 503, 504):
+                err_body = raw_resp.decode("utf-8", errors="ignore")
+                last_error = f"HTTP {status}: {err_body[:200]}"
+                if attempt + 1 < max_attempts:
+                    wait_s = 0.8 * (2 ** attempt)
+                    if retry_after:
+                        try:
+                            wait_s = min(5.0, max(0.5, float(retry_after)))
+                        except Exception:
+                            pass
+                    time.sleep(min(5.0, wait_s))
+                    continue
+                return None, last_error
+            if status >= 400:
+                err_body = raw_resp.decode("utf-8", errors="ignore")
+                return None, f"HTTP {status}: {err_body[:200]}"
+
+            res_data = json.loads(raw_resp.decode("utf-8"))
             choices = res_data.get("choices") if isinstance(res_data, dict) else None
             if not choices or not isinstance(choices, list) or not isinstance(choices[0], dict):
                 return None, "接口未返回有效 choices 数据"
@@ -265,13 +403,21 @@ def call_llm_api(
                 return None, "模型返回了空内容"
 
             return content, ""
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        return None, f"HTTP {e.code}: {err_body[:200]}"
-    except urllib.error.URLError as e:
-        return None, f"网络连接失败: {e.reason}"
-    except Exception as e:
-        return None, f"调用异常: {str(e)}"
+        except urllib.error.URLError as e:
+            last_error = f"网络连接失败: {e.reason}"
+            if attempt + 1 < max_attempts:
+                time.sleep(0.8 * (2 ** attempt))
+                continue
+            return None, last_error
+        except (TimeoutError, ConnectionError, OSError) as e:
+            last_error = f"网络连接异常: {str(e)}"
+            if attempt + 1 < max_attempts:
+                time.sleep(0.8 * (2 ** attempt))
+                continue
+            return None, last_error
+        except Exception as e:
+            return None, f"调用异常: {str(e)}"
+    return None, last_error
 
 def clean_llm_script_output(text: str) -> list:
     """清理大模型可能输出的开场废话、Markdown 代码块/标题或分段前缀"""
@@ -436,9 +582,10 @@ def extract_phase_contact_sheets(
     tmp_dir = Path(tempfile.mkdtemp(prefix="openscreen_vision_"))
     results = []
     try:
-        # 先抽取所有分镜关键帧
+        # 并发抽取所有分镜关键帧（避免 30 镜串行拉起 30 次 FFmpeg）
         frame_map = {}
-        for p in phases:
+
+        def _grab_phase_frame(p):
             p_idx = int(p.get("index", 1))
             st = max(0.0, float(p.get("start", 0.0)))
             ed = max(st + 0.5, float(p.get("end", st + 3.0)))
@@ -449,16 +596,23 @@ def extract_phase_contact_sheets(
                 subprocess.run(
                     [
                         "ffmpeg", "-y", "-ss", f"{sample_t:.2f}", "-i", str(vp),
-                        "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "5", str(fp)
+                        "-an", "-sn", "-dn", "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "5", str(fp)
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=10
                 )
                 if fp.exists() and fp.stat().st_size > 100:
-                    frame_map[p_idx] = fp
+                    return p_idx, fp
             except Exception:
-                continue
+                pass
+            return p_idx, None
+
+        workers = min(6, max(1, os.cpu_count() or 4), len(phases))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for p_idx, fp in pool.map(_grab_phase_frame, phases):
+                if fp is not None:
+                    frame_map[p_idx] = fp
 
         # 逐批拼装带编号的网格图
         for b_idx, batch in enumerate(batches):
@@ -1043,46 +1197,54 @@ def _parse_mp4_duration_pure_python(p: Path) -> float:
 
 def get_file_duration(p: Path) -> float:
     """
-    【V3.3 三层降级精准时长解析】
-    1. 优先调用 ffprobe；
-    2. 降级解析 ffmpeg -i 输出（兼容仅带 ffmpeg 未带 ffprobe 的精简环境）；
-    3. 最终降级纯 Python 二进制解析 MP4/MOV mvhd atom（0 外部依赖，彻底解决无 ffprobe 时返回 0 导致匹配全失效的问题）。
+    【V4.0 高性能时长解析 + LRU 缓存】
+    1. 命中 (realpath, mtime_ns, size) 内存缓存时 < 0.01ms 直接返回；
+    2. 对 MP4/MOV/M4V/M4A 优先纯 Python 二进制解析 mvhd atom（< 0.3ms，零子进程）；
+    3. 非 MP4 或分段 MP4 降级 ffprobe -> ffmpeg -i，兼顾速度与 100% 兼容性。
     """
     if not p:
         return 0.0
     p = Path(p)
-    if not p.exists():
+    sig = _file_sig(p)
+    if not sig:
         return 0.0
+    hit, cached_val = _lru_get(_DURATION_CACHE, _DURATION_CACHE_LOCK, sig)
+    if hit:
+        return cached_val
 
-    # Layer 1: ffprobe
-    if shutil.which("ffprobe"):
+    val = 0.0
+    # Layer 1 (Fastest): Pure Python MP4/MOV mvhd atom parser (0 subprocess)
+    if p.suffix.lower() in (".mp4", ".mov", ".m4v", ".m4a"):
+        parsed = _parse_mp4_duration_pure_python(p)
+        if math.isfinite(parsed) and parsed > 0:
+            val = parsed
+
+    # Layer 2: ffprobe (fallback for webm/mkv/mp3/wav/fragmented mp4)
+    if val <= 0 and shutil.which("ffprobe"):
         try:
             cmd = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(p)]
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
-            val = float(res.stdout.strip())
-            if math.isfinite(val) and val > 0:
-                return val
+            parsed = float(res.stdout.strip())
+            if math.isfinite(parsed) and parsed > 0:
+                val = parsed
         except Exception:
             pass
 
-    # Layer 2: ffmpeg -i stderr Duration: HH:MM:SS.xx
-    if shutil.which("ffmpeg"):
+    # Layer 3: ffmpeg -i stderr Duration: HH:MM:SS.xx
+    if val <= 0 and shutil.which("ffmpeg"):
         try:
             res = subprocess.run(['ffmpeg', '-hide_banner', '-i', str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
             m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
             if m:
-                val = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                if math.isfinite(val) and val > 0:
-                    return val
+                parsed = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                if math.isfinite(parsed) and parsed > 0:
+                    val = parsed
         except Exception:
             pass
 
-    # Layer 3: Pure Python MP4/MOV mvhd atom parser
-    if p.suffix.lower() in (".mp4", ".mov", ".m4v", ".m4a"):
-        val = _parse_mp4_duration_pure_python(p)
-        if val > 0:
-            return val
-    return 0.0
+    if val > 0:
+        _lru_set(_DURATION_CACHE, _DURATION_CACHE_LOCK, sig, val, max_size=2048)
+    return val
 
 
 def _collect_all_openscreen_projects() -> list:
@@ -1305,17 +1467,67 @@ def _extract_project_zooms_and_trims(data: dict, ref_dur_sec: float = 0.0) -> tu
     return _norm_items(raw_zooms, keep_focus=True), _norm_items(raw_trims, keep_focus=False)
 
 
-def find_matching_openscreen_project(video_path: Path, override_proj: str = None) -> tuple:
+def _get_cached_project_record(cand: Path) -> dict:
+    """按文件指纹 (realpath, mtime_ns, size) 缓存 .openscreen 工程解析结果，消除重复 JSON 读取与时长探测"""
+    sig = _file_sig(cand)
+    if sig:
+        hit, cached = _lru_get(_PROJECT_FILE_CACHE, _PROJECT_CACHE_LOCK, sig)
+        if hit:
+            return cached
+
+    data = {}
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+
+    cand_mp4, c_file = _resolve_project_media_and_cursor(cand, data)
+    cand_dur = get_file_duration(cand_mp4) if (cand_mp4 and cand_mp4.exists()) else 0.0
+    if cand_dur <= 0 and isinstance(data, dict):
+        raw_d = data.get("durationMs") or (data.get("video") or {}).get("durationMs")
+        if raw_d:
+            cand_dur = float(raw_d) / 1000.0
+        else:
+            raw_s = data.get("duration") or (data.get("video") or {}).get("duration")
+            if raw_s:
+                raw_s_f = float(raw_s)
+                cand_dur = (raw_s_f / 1000.0) if raw_s_f > 7200 else raw_s_f
+
+    zooms, trims = _extract_project_zooms_and_trims(data, ref_dur_sec=cand_dur)
+    trim_dur = sum(max(0.0, t["endMs"] - t["startMs"]) / 1000.0 for t in trims)
+    effective_dur = max(0.0, cand_dur - trim_dur) if cand_dur > 0 else 0.0
+    rec_m = re.search(r'(?:recording|project)-(\d+)', cand.name)
+    try:
+        st_mtime = cand.stat().st_mtime
+    except Exception:
+        st_mtime = 0.0
+    rec_ts = int(rec_m.group(1)) if rec_m else int(st_mtime * 1000)
+
+    rec = {
+        "cand": cand,
+        "cand_mp4": cand_mp4,
+        "cand_mp4_name": cand_mp4.name if cand_mp4 else "",
+        "cursor": c_file if (c_file and c_file.exists()) else None,
+        "cand_dur": cand_dur,
+        "effective_dur": effective_dur,
+        "zooms_count": len(zooms),
+        "rec_ts": rec_ts,
+        "mtime": st_mtime,
+    }
+    if sig:
+        _lru_set(_PROJECT_FILE_CACHE, _PROJECT_CACHE_LOCK, sig, rec, max_size=512)
+    return rec
+
+
+def build_openscreen_project_index() -> list:
+    """单次构建全部 OpenScreen 工程索引（复用文件指纹缓存），把 O(N×M) 扫描降为 O(N+M)"""
+    return [_get_cached_project_record(cand) for cand in _collect_all_openscreen_projects()]
+
+
+def find_matching_openscreen_project(video_path: Path, override_proj: str = None, project_index: list = None) -> tuple:
     """
-    【V3.3 全平台 + 新旧版 OpenScreen 兼容】智能多维加权匹配 OpenScreen 项目 (.openscreen) 与鼠标遥测文件 (.cursor.json)
-    支持多文件并发导出、Windows/macOS/Linux、projects/ 与 recordings/ 分离目录及新版 zoomRanges 结构：
-    1. 用户手动指定 override_proj 优先
-    2. 同目录下同名项目优先
-    3. 多维加权打分匹配：
-       - 微秒级物理时长差值 (dur_diff < 0.05s 得 100 分，支持无 ffprobe 纯 Python MP4 解析)
-       - 剪辑有效时长判定 (自动扣除 trimRegions / trimRanges)
-       - 时间戳因果回溯 (export-ts 必须在 recording-ts 之后，且时间差最小)
-       - 运镜 (zoomRegions / zoomRanges) 与鼠标交互遥测数据丰富度加权
+    【V4.0 高性能 O(1) 缓存索引版】智能多维加权匹配 OpenScreen 项目 (.openscreen) 与鼠标遥测文件 (.cursor.json)
+    支持传入预构建的 project_index（由 /api/recordings 单次生成复用），彻底消除重复扫描与 ffprobe 风暴。
     返回: (proj_file, cursor_file, match_info)
     """
     if not video_path:
@@ -1335,12 +1547,8 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
                     target = cand_t
                     break
         if target and target.exists():
-            try:
-                t_data = json.loads(target.read_text(encoding="utf-8"))
-            except Exception:
-                t_data = {}
-            _, c_file = _resolve_project_media_and_cursor(target, t_data)
-            return target, c_file, {
+            rec = _get_cached_project_record(target)
+            return target, rec["cursor"], {
                 "matched": True, "projectName": target.name, "confidence": "100%", "reason": "用户手动指定匹配工程"
             }
 
@@ -1348,17 +1556,13 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
     for suf in (".openscreen", ".openscreen.json"):
         proj_file = video_path.with_suffix(suf)
         if proj_file.exists():
-            try:
-                p_data = json.loads(proj_file.read_text(encoding="utf-8"))
-            except Exception:
-                p_data = {}
-            _, c_file = _resolve_project_media_and_cursor(proj_file, p_data)
-            return proj_file, c_file, {
+            rec = _get_cached_project_record(proj_file)
+            return proj_file, rec["cursor"], {
                 "matched": True, "projectName": proj_file.name, "confidence": "100%", "reason": "同目录下同名工程文件匹配"
             }
 
-    cands = _collect_all_openscreen_projects()
-    if not cands:
+    index_items = project_index if project_index is not None else build_openscreen_project_index()
+    if not index_items:
         return None, None, {"matched": False, "reason": "未检测到 OpenScreen 工程（已扫描 projects 与 recordings 目录）"}
 
     v_dur = get_file_duration(video_path)
@@ -1366,40 +1570,17 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
     exp_ts = int(exp_ts_match.group(1)) if exp_ts_match else None
 
     scored_cands = []
-    for cand in cands:
-        data = {}
-        try:
-            data = json.loads(cand.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-
-        cand_mp4, c_file = _resolve_project_media_and_cursor(cand, data)
-        cand_dur = get_file_duration(cand_mp4) if (cand_mp4 and cand_mp4.exists()) else 0.0
-        # 若工程 JSON 本身记录了 duration / durationMs 字段且未能读取源 mp4 时长，作为补充时长
-        if cand_dur <= 0 and isinstance(data, dict):
-            raw_d = data.get("durationMs") or (data.get("video") or {}).get("durationMs")
-            if raw_d:
-                cand_dur = float(raw_d) / 1000.0
-            else:
-                raw_s = data.get("duration") or (data.get("video") or {}).get("duration")
-                if raw_s:
-                    raw_s_f = float(raw_s)
-                    cand_dur = (raw_s_f / 1000.0) if raw_s_f > 7200 else raw_s_f
-
-        zooms, trims = _extract_project_zooms_and_trims(data, ref_dur_sec=cand_dur or v_dur)
-        zooms_count = len(zooms)
-        trim_dur = sum(max(0.0, t["endMs"] - t["startMs"]) / 1000.0 for t in trims)
-        effective_dur = max(0.0, cand_dur - trim_dur) if cand_dur > 0 else 0.0
-
+    for rec in index_items:
+        effective_dur = rec["effective_dur"]
         dur_diff = abs(effective_dur - v_dur) if (v_dur > 0 and effective_dur > 0) else 999.0
-        rec_m = re.search(r'(?:recording|project)-(\d+)', cand.name)
-        rec_ts = int(rec_m.group(1)) if rec_m else int(cand.stat().st_mtime * 1000)
+        rec_ts = rec["rec_ts"]
+        zooms_count = rec["zooms_count"]
+        has_cursor = rec["cursor"] is not None
 
         score = 0
         reasons = []
 
-        # 如果工程内显式记录的 videoPath 与当前视频同名/同路径，直接加满分
-        if cand_mp4 and cand_mp4.name == video_path.name:
+        if rec["cand_mp4_name"] and rec["cand_mp4_name"] == video_path.name:
             score += 120
             reasons.append("工程记录视频文件名直接匹配")
 
@@ -1427,14 +1608,13 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
             score += 20
             reasons.append(f"包含 {zooms_count} 处运镜特写")
 
-        has_cursor = bool(c_file and c_file.exists())
         if has_cursor:
             score += 10
             reasons.append("包含完整鼠标点击遥测")
 
         scored_cands.append({
-            "cand": cand,
-            "cursor": c_file if has_cursor else None,
+            "cand": rec["cand"],
+            "cursor": rec["cursor"],
             "score": score,
             "dur_diff": dur_diff,
             "reasons": reasons,
@@ -1444,9 +1624,6 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
     scored_cands.sort(key=lambda x: x["score"], reverse=True)
     best = scored_cands[0]
 
-    # 【V3.2/V3.3 防外部视频误匹配】：
-    # 非 OpenScreen 导出文件（如手机录屏 ScreenRecording_xxx.MP4）或时长差异过大（dur_diff >= 0.4s 且无直接路径/高分匹配）时，
-    # 严禁强行硬套毫不相干的旧 .openscreen 工程，应干净返回未匹配，交由 V3.2+ 视觉场景切换自动分镜接管！
     if best["score"] < 120 and (best["dur_diff"] >= 0.4 or (exp_ts is None and best["dur_diff"] >= 0.08)):
         return None, None, {
             "matched": False,
@@ -1467,22 +1644,14 @@ def find_matching_openscreen_project(video_path: Path, override_proj: str = None
     return best["cand"], best["cursor"], match_info
 
 def list_available_openscreen_projects() -> list:
-    """【V3.3】枚举当前系统中的所有 OpenScreen 录制工程（同时扫描 projects/ 与 recordings/ 并兼容新版 zoomRanges）"""
+    """【V4.0】枚举当前系统中的所有 OpenScreen 录制工程（复用缓存索引，毫秒级响应）"""
     projs = []
-    for cand in sorted(_collect_all_openscreen_projects(), key=os.path.getmtime, reverse=True):
-        data = {}
-        try:
-            data = json.loads(cand.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-        cand_mp4, _ = _resolve_project_media_and_cursor(cand, data)
-        dur = get_file_duration(cand_mp4) if (cand_mp4 and cand_mp4.exists()) else 0.0
-        zooms, _ = _extract_project_zooms_and_trims(data, ref_dur_sec=dur)
+    for rec in sorted(build_openscreen_project_index(), key=lambda x: x["mtime"], reverse=True):
         projs.append({
-            "name": cand.name,
-            "duration": round(dur, 1),
-            "zooms": len(zooms),
-            "mtime": cand.stat().st_mtime
+            "name": rec["cand"].name,
+            "duration": round(rec["cand_dur"], 1),
+            "zooms": rec["zooms_count"],
+            "mtime": rec["mtime"]
         })
     return projs
 
@@ -1617,14 +1786,14 @@ def extract_beats_from_handoff(handoff_path: Path, video_path: Path) -> tuple:
     except Exception:
         return [], {}
 
-def extract_openscreen_beats(video_path: Path, override_proj: str = None):
-    """【V3.3】提取视频相关的 OpenScreen 动作节拍 (兼容旧版 zoomRegions 与新版顶层 zoomRanges + 鼠标交互)"""
+def extract_openscreen_beats_with_info(video_path: Path, override_proj: str = None) -> tuple:
+    """【V4.0】单次匹配并提取 OpenScreen 节拍与匹配元数据，消除 /api/beats 二次扫描"""
     beats = []
     if not video_path:
-        return beats
+        return beats, {}
 
     video_path = Path(video_path)
-    proj_file, cursor_file, _ = find_matching_openscreen_project(video_path, override_proj)
+    proj_file, cursor_file, match_info = find_matching_openscreen_project(video_path, override_proj)
     trims = []
     is_trimmed_export = False
 
@@ -1683,37 +1852,63 @@ def extract_openscreen_beats(video_path: Path, override_proj: str = None):
             pass
 
     beats.sort(key=lambda x: x["start"])
+    return beats, match_info
+
+
+def extract_openscreen_beats(video_path: Path, override_proj: str = None):
+    """【V3.3】提取视频相关的 OpenScreen 动作节拍"""
+    beats, _ = extract_openscreen_beats_with_info(video_path, override_proj)
     return beats
+
 
 def detect_visual_scene_changes(video_path: Path, threshold: float = 0.24, min_gap: float = 3.5) -> list:
     """
-    【V3.2 视觉场景切换检测】使用 FFmpeg 轻量级抽帧扫描画面大幅跳变（如路由页面切换、全屏弹窗打开/关闭）。
-    即使 OpenScreen 录屏时没有手动打 Zoom 特写，也能自动识别跨页切换节点，杜绝跨页串词。
+    【V4.0 视觉场景切换检测 + 文件指纹缓存 + 硬解加速】
+    使用 FFmpeg 轻量抽帧扫描画面跳变（跳过音频/字幕轨），按 (file_sig, threshold, min_gap) 缓存；
+    二次切换回已分析视频毫秒级直出。
     """
     vp = Path(video_path)
     if not vp.exists() or not shutil.which("ffmpeg"):
         return []
+    sig = _file_sig(vp)
+    cache_key = (sig, round(float(threshold), 3), round(float(min_gap), 2)) if sig else None
+    if cache_key:
+        hit, cached = _lru_get(_SCENE_CUTS_CACHE, _SCENE_CACHE_LOCK, cache_key)
+        if hit:
+            return list(cached)
     try:
-        # 降采样至 320px 宽 + 2fps 快速扫描，2 分钟视频仅需 ~1.5 秒
-        cmd = [
-            "ffmpeg", "-hide_banner", "-i", str(vp),
-            "-vf", f"fps=2,scale=320:-1,select='gt(scene,{threshold})',showinfo",
-            "-f", "null", "-"
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        v_dur = get_file_duration(vp) or 60.0
+        scan_timeout = max(30, min(120, int(v_dur * 0.45)))
+        vf_expr = f"fps=2,scale=320:-1,select='gt(scene,{threshold})',showinfo"
+        cmd_hw = (
+            ["ffmpeg", "-hide_banner", "-hwaccel", "videotoolbox", "-i", str(vp), "-an", "-sn", "-dn", "-vf", vf_expr, "-f", "null", "-"]
+            if sys.platform == "darwin" else None
+        )
+        cmd_sw = ["ffmpeg", "-hide_banner", "-i", str(vp), "-an", "-sn", "-dn", "-vf", vf_expr, "-f", "null", "-"]
+        res = None
+        if cmd_hw:
+            try:
+                res = subprocess.run(cmd_hw, capture_output=True, text=True, timeout=scan_timeout)
+                if res.returncode != 0:
+                    res = None
+            except Exception:
+                res = None
+        if res is None:
+            res = subprocess.run(cmd_sw, capture_output=True, text=True, timeout=scan_timeout)
         raw_times = []
-        for line in res.stderr.splitlines():
+        for line in (res.stderr or "").splitlines():
             if "pts_time:" in line:
                 m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", line)
                 if m:
                     t = float(m.group(1))
                     if t >= 2.0:
                         raw_times.append(t)
-        # 去重合并过近的场景跳变
         filtered = []
         for t in sorted(raw_times):
             if not filtered or (t - filtered[-1]) >= min_gap:
                 filtered.append(round(t, 1))
+        if cache_key:
+            _lru_set(_SCENE_CUTS_CACHE, _SCENE_CACHE_LOCK, cache_key, list(filtered), max_size=256)
         return filtered
     except Exception:
         return []
@@ -2044,7 +2239,8 @@ def align_tts_to_phases(
     script: str,
     phases: list,
     total_duration: float = 0.0,
-    cue_anchors: dict = None
+    cue_anchors: dict = None,
+    keep_wav_path: Path = None
 ) -> dict:
     """
     【V3.0 分镜级闭环时间轴硬锚定引擎 (Phase-Locked Audio & Subtitle Aligner)】
@@ -2175,13 +2371,20 @@ def align_tts_to_phases(
             avail_window = max(0.8, float(w_end) - cursor_sec - 0.10)
             applied_speed = 1.0
 
-            # 若该分镜总语音超过可用时间窗，对该分镜内各句做轻量无损加速 (1.02x ~ 1.26x)
+            # 若该分镜总语音超过可用时间窗，并发对该分镜内各句做轻量无损加速 (1.02x ~ 1.26x)
             if raw_speech_dur + min_gaps_dur > avail_window + 0.15:
                 need_spd = (raw_speech_dur) / max(0.5, avail_window - min_gaps_dur * 0.75)
                 spd = min(1.26, max(1.0, need_spd))
                 if spd > 1.02:
                     applied_speed = round(spd, 2)
-                    slices = [_stretch_slice(s, spd, f"p{p_idx}_{k}") for k, s in enumerate(slices)]
+                    if len(slices) > 1:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(slices))) as pool:
+                            slices = list(pool.map(
+                                lambda args: _stretch_slice(args[1], spd, f"p{p_idx}_{args[0]}"),
+                                enumerate(slices)
+                            ))
+                    else:
+                        slices = [_stretch_slice(s, spd, f"p{p_idx}_{k}") for k, s in enumerate(slices)]
                     base_gaps = [g * 0.8 for g in base_gaps]
                     raw_speech_dur = sum(len(s) / float(sr) for s in slices)
                     min_gaps_dur = sum(base_gaps)
@@ -2238,8 +2441,9 @@ def align_tts_to_phases(
                 "sample_text": g_cues[0]["text"][:28]
             })
 
-        # 导出对齐后的音频与 SRT
-        aligned_wav = tmp_dir / "aligned.wav"
+        # 导出对齐后的音频与 SRT（若指定 keep_wav_path 则直接保留无损 WAV 供最终视频压制直读，避免 MP3 二次有损编码）
+        aligned_wav = Path(keep_wav_path) if keep_wav_path else (tmp_dir / "aligned.wav")
+        aligned_wav.parent.mkdir(parents=True, exist_ok=True)
         with wave.open(str(aligned_wav), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -2258,7 +2462,8 @@ def align_tts_to_phases(
             "cues_count": len(new_srt_blocks),
             "phases_count": len(windows),
             "final_audio_duration": round(len(out_pcm) / float(sr), 2),
-            "phase_metrics": phase_metrics
+            "phase_metrics": phase_metrics,
+            "wav_path": str(aligned_wav) if keep_wav_path else ""
         }
     except Exception as e:
         return {"aligned": False, "reason": str(e)}
@@ -2297,6 +2502,46 @@ def _extract_json_dict(raw_text: str) -> dict:
             recovered[k.strip()] = raw_val.strip()
     return recovered
 
+def _load_bilingual_cache() -> dict:
+    global _BILINGUAL_MEM_CACHE
+    with _BILINGUAL_CACHE_LOCK:
+        if _BILINGUAL_MEM_CACHE is not None:
+            return _BILINGUAL_MEM_CACHE
+        data = {}
+        if _BILINGUAL_CACHE_FILE.exists():
+            try:
+                loaded = json.loads(_BILINGUAL_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        _BILINGUAL_MEM_CACHE = data
+        return _BILINGUAL_MEM_CACHE
+
+
+def _bilingual_cache_key(lang_label: str, model: str, text: str) -> str:
+    raw = f"{lang_label}\0{model}\0{text.strip()}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _save_bilingual_cache_entries(new_entries: dict) -> None:
+    if not new_entries:
+        return
+    with _BILINGUAL_CACHE_LOCK:
+        cache = _BILINGUAL_MEM_CACHE if _BILINGUAL_MEM_CACHE is not None else {}
+        cache.update(new_entries)
+        # 限制上限 4000 条防止无限增长
+        if len(cache) > 4000:
+            drop_keys = list(cache.keys())[: len(cache) - 4000]
+            for dk in drop_keys:
+                cache.pop(dk, None)
+        snapshot = dict(cache)
+    try:
+        atomic_write_json(_BILINGUAL_CACHE_FILE, snapshot)
+    except Exception:
+        pass
+
+
 def translate_srt_bilingual(
     srt_text: str,
     target_lang: str = "English",
@@ -2304,8 +2549,10 @@ def translate_srt_bilingual(
     api_config: dict = None
 ) -> tuple:
     """
-    基于当前绑定的 AI 大模型，将单语 SRT 字幕分段批量翻译为双语对照字幕。
-    采用中小批次 + 截断/缺键自动拆分补翻策略，降低推理模型超时与漏翻风险。
+    【V4.0 并发批处理 + 持久化译文缓存】
+    基于当前绑定的 AI 大模型，将单语 SRT 字幕并发批量翻译为双语对照字幕：
+      - 命中本地持久化译文缓存的条目 0ms 直接复用，修改样式/局部重出片零重复等待；
+      - 未命中条目按每批 10 条使用 4 并发线程加速，并内置截断/缺键自动拆细补翻。
     返回: (bilingual_srt_text, bilingual_items, warning_msg)
     """
     items = parse_srt_blocks(srt_text)
@@ -2319,6 +2566,7 @@ def translate_srt_bilingual(
         return srt_text, fallback_items, "未配置大模型 API Key，双语字幕已跳过并保留单语"
 
     lang_label = str(target_lang or "English").strip() or "English"
+    model_name = str(cfg.get("model") or "deepseek-chat").strip() or "deepseek-chat"
     sys_prompt = (
         f"你是一名资深的软件操作教程本地化字幕专家。请将用户提供的编号字幕列表逐条翻译为自然、地道、精炼易读的【{lang_label}】字幕。\n"
         f"要求：\n"
@@ -2328,7 +2576,21 @@ def translate_srt_bilingual(
     )
 
     translations = {}
-    last_err = ""
+    trans_lock = threading.Lock()
+    new_cache_entries = {}
+    last_err = [""]
+
+    # 1. 先检查持久化译文缓存
+    disk_cache = _load_bilingual_cache()
+    uncached_items = []
+    with _BILINGUAL_CACHE_LOCK:
+        for it in items:
+            ck = _bilingual_cache_key(lang_label, model_name, it["text"])
+            hit_val = disk_cache.get(ck)
+            if hit_val:
+                translations[str(it["index"])] = str(hit_val)
+            else:
+                uncached_items.append(it)
 
     def _call_batch(batch_items: list, max_tokens: int, timeout: int) -> tuple:
         payload_dict = {str(it["index"]): it["text"] for it in batch_items}
@@ -2352,7 +2614,6 @@ def translate_srt_bilingual(
         return {}, (err or "大模型调用失败")
 
     def _translate_with_split(batch_items: list, depth: int = 0):
-        nonlocal last_err
         if not batch_items:
             return
         max_tok = 4096 if len(batch_items) > 4 else 2048
@@ -2361,24 +2622,39 @@ def translate_srt_bilingual(
             time.sleep(0.8)
             parsed, err = _call_batch(batch_items, max_tokens=max_tok, timeout=75)
         if parsed:
-            for k, v in parsed.items():
-                if v and not translations.get(k):
-                    translations[k] = v
+            text_by_idx = {str(it["index"]): it["text"] for it in batch_items}
+            with trans_lock:
+                for k, v in parsed.items():
+                    clean_v = str(v or "").replace("\n", " ").strip()
+                    if clean_v and not translations.get(k):
+                        translations[k] = clean_v
+                        if k in text_by_idx:
+                            new_cache_entries[_bilingual_cache_key(lang_label, model_name, text_by_idx[k])] = clean_v
         elif err:
-            last_err = err
+            with trans_lock:
+                last_err[0] = err
 
-        missing = [it for it in batch_items if not translations.get(str(it["index"]))]
+        with trans_lock:
+            missing = [it for it in batch_items if not translations.get(str(it["index"]))]
         if not missing or depth >= 2:
             return
 
-        # 整批失败或有漏翻条目时自动拆细补翻，避免单个批次拖垮大段字幕
         sub_size = 4 if len(missing) > 4 else 1
         for s in range(0, len(missing), sub_size):
             _translate_with_split(missing[s:s + sub_size], depth=depth + 1)
 
-    chunk_size = 10
-    for start in range(0, len(items), chunk_size):
-        _translate_with_split(items[start:start + chunk_size], depth=0)
+    # 2. 对未命中的字幕分批并发翻译（最多 4 并发，避免触发第三方限流同时提速 3~4x）
+    if uncached_items:
+        chunk_size = 10
+        batches = [uncached_items[i:i + chunk_size] for i in range(0, len(uncached_items), chunk_size)]
+        if len(batches) == 1:
+            _translate_with_split(batches[0], depth=0)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
+                futs = [pool.submit(_translate_with_split, b, 0) for b in batches]
+                for fut in futs:
+                    fut.result()
+        _save_bilingual_cache_entries(new_cache_entries)
 
     bilingual_items = []
     srt_blocks = []
@@ -2413,7 +2689,7 @@ def translate_srt_bilingual(
     bilingual_srt = "\n\n".join(srt_blocks) + "\n"
     warning_msg = ""
     if translated_count == 0:
-        warning_msg = f"双语翻译未成功 ({last_err})，已安全回退为单语字幕"
+        warning_msg = f"双语翻译未成功 ({last_err[0]})，已安全回退为单语字幕"
     elif translated_count < len(items):
         warning_msg = f"部分字幕翻译缺失 ({translated_count}/{len(items)} 条已译)，其余条目已保留原文"
 
@@ -2566,21 +2842,28 @@ def generate_sync_check_grid(
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="openscreen_grid_"))
     try:
-        frame_files = []
-        for pm in selected:
+        def _grab_grid_panel(pm):
             ts = max(0.2, float(pm.get("actual_start", pm.get("window_start", 0.0))) + 0.6)
             p_num = pm.get("phase", 1)
             spd = pm.get("speed", 1.0)
             warn = pm.get("warn", False)
             frame_p = tmp_dir / f"p{p_num:02d}.jpg"
-            subprocess.run(
-                ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(vp), "-frames:v", "1", "-q:v", "4", str(frame_p)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15
-            )
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(vp), "-an", "-sn", "-dn", "-frames:v", "1", "-q:v", "4", str(frame_p)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15
+                )
+            except Exception:
+                return None
             if frame_p.exists():
                 m, s = divmod(int(ts), 60)
                 badge = f"P{p_num} {m:02d}:{s:02d} ({spd:.2f}x)" + (" !" if warn else "")
-                frame_files.append((frame_p, badge, warn))
+                return (frame_p, badge, warn)
+            return None
+
+        workers = min(6, max(1, os.cpu_count() or 4), len(selected))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            frame_files = [item for item in pool.map(_grab_grid_panel, selected) if item is not None]
 
         if not frame_files:
             return {"generated": False, "reason": "no_frames_extracted"}

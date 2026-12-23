@@ -62,6 +62,36 @@ let voiceInstallProc: ChildProcess | null = null;
 let voiceInstallCancelRequested = false;
 let voiceInstallStep: VoiceExtStatus["step"] = "idle";
 let voiceInstallError: string | null = null;
+let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface DirSizeCacheEntry {
+	dirPath: string;
+	mtimeMs: number;
+	sizeBytes: number;
+	checkedAt: number;
+}
+interface VoiceProbeCacheEntry {
+	pyPath: string;
+	pyMtimeMs: number;
+	cfgMtimeMs: number;
+	result: { ok: boolean; device: "mps" | "cuda" | "cpu" | null; error?: string };
+	checkedAt: number;
+}
+let dirSizeCache: DirSizeCacheEntry | null = null;
+let voiceProbeCache: VoiceProbeCacheEntry | null = null;
+
+function invalidateVoiceExtCache(): void {
+	dirSizeCache = null;
+	voiceProbeCache = null;
+}
+
+function getMtimeMsSafe(p: string): number {
+	try {
+		return fs.statSync(p).mtimeMs;
+	} catch {
+		return 0;
+	}
+}
 
 function resolveStudioDir(): string {
 	if (app.isPackaged) {
@@ -167,38 +197,66 @@ function writeVoiceExtConfig(next: VoiceExtConfig): VoiceExtConfig {
 	return clean;
 }
 
-function measureDirSizeSafe(dirPath: string): number {
+async function measureDirSizeAsync(dirPath: string): Promise<number> {
 	try {
-		if (!fs.existsSync(dirPath)) return 0;
-		const st = fs.lstatSync(dirPath);
+		const st = await fs.promises.lstat(dirPath);
 		if (st.isSymbolicLink() || !st.isDirectory()) return 0;
+		const now = Date.now();
+		if (
+			dirSizeCache &&
+			dirSizeCache.dirPath === dirPath &&
+			dirSizeCache.mtimeMs === st.mtimeMs &&
+			now - dirSizeCache.checkedAt < 60_000
+		) {
+			return dirSizeCache.sizeBytes;
+		}
 		let total = 0;
-		let visited = 0;
-		const stack = [dirPath];
-		while (stack.length > 0 && visited < 40_000) {
-			const current = stack.pop();
-			if (!current) break;
-			let entries: fs.Dirent[];
-			try {
-				entries = fs.readdirSync(current, { withFileTypes: true });
-			} catch {
-				continue;
-			}
-			for (const entry of entries) {
-				visited += 1;
-				const full = path.join(current, entry.name);
-				if (entry.isSymbolicLink()) continue;
-				if (entry.isDirectory()) {
-					stack.push(full);
-				} else if (entry.isFile()) {
-					try {
-						total += fs.statSync(full).size;
-					} catch {
-						// skip transient files
+		if (process.platform !== "win32") {
+			total = await new Promise<number>((resolve) => {
+				execFile("du", ["-sk", dirPath], { timeout: 10_000 }, (err, stdout) => {
+					if (!err && stdout) {
+						const kb = Number.parseInt(stdout.trim().split(/\s+/)[0] ?? "", 10);
+						if (Number.isFinite(kb) && kb >= 0) {
+							resolve(kb * 1024);
+							return;
+						}
+					}
+					resolve(-1);
+				});
+			});
+		} else {
+			total = -1;
+		}
+		if (total < 0) {
+			total = 0;
+			let visited = 0;
+			const stack = [dirPath];
+			while (stack.length > 0 && visited < 40_000) {
+				const current = stack.pop();
+				if (!current) break;
+				let entries: fs.Dirent[];
+				try {
+					entries = await fs.promises.readdir(current, { withFileTypes: true });
+				} catch {
+					continue;
+				}
+				for (const entry of entries) {
+					visited += 1;
+					const full = path.join(current, entry.name);
+					if (entry.isSymbolicLink()) continue;
+					if (entry.isDirectory()) {
+						stack.push(full);
+					} else if (entry.isFile()) {
+						try {
+							total += (await fs.promises.stat(full)).size;
+						} catch {
+							// skip transient files
+						}
 					}
 				}
 			}
 		}
+		dirSizeCache = { dirPath, mtimeMs: st.mtimeMs, sizeBytes: total, checkedAt: Date.now() };
 		return total;
 	} catch {
 		return 0;
@@ -208,7 +266,23 @@ function measureDirSizeSafe(dirPath: string): number {
 function probeVoicePython(
 	pyPath: string,
 	timeoutMs = 20_000,
+	force = false,
 ): Promise<{ ok: boolean; device: "mps" | "cuda" | "cpu" | null; error?: string }> {
+	const pyMtimeMs = getMtimeMsSafe(pyPath);
+	const cfgMtimeMs = getMtimeMsSafe(getVoiceExtConfigPath());
+	const now = Date.now();
+	if (
+		!force &&
+		voiceProbeCache &&
+		voiceProbeCache.pyPath === pyPath &&
+		voiceProbeCache.pyMtimeMs === pyMtimeMs &&
+		voiceProbeCache.cfgMtimeMs === cfgMtimeMs &&
+		(voiceProbeCache.result.ok
+			? now - voiceProbeCache.checkedAt < 120_000
+			: now - voiceProbeCache.checkedAt < 10_000)
+	) {
+		return Promise.resolve(voiceProbeCache.result);
+	}
 	return new Promise((resolve) => {
 		const code = [
 			"import json, sys",
@@ -223,23 +297,25 @@ function probeVoicePython(
 			["-c", code],
 			{ timeout: timeoutMs, windowsHide: true },
 			(err, stdout, stderr) => {
+				let res: { ok: boolean; device: "mps" | "cuda" | "cpu" | null; error?: string };
 				if (err) {
 					const detail = (stderr || err.message || "").trim().split(/\r?\n/).slice(-3).join(" ");
-					resolve({ ok: false, device: null, error: detail || "缺少 PyTorch 或 F5-TTS 依赖" });
-					return;
-				}
-				const match = /OSS_PROBE:(\{.*\})/.exec(stdout || "");
-				if (match) {
-					try {
-						const data = JSON.parse(match[1]) as { device?: string };
-						const dev = data.device === "mps" || data.device === "cuda" ? data.device : "cpu";
-						resolve({ ok: true, device: dev });
-						return;
-					} catch {
-						// fall through
+					res = { ok: false, device: null, error: detail || "缺少 PyTorch 或 F5-TTS 依赖" };
+				} else {
+					const match = /OSS_PROBE:(\{.*\})/.exec(stdout || "");
+					let dev: "mps" | "cuda" | "cpu" = "cpu";
+					if (match) {
+						try {
+							const data = JSON.parse(match[1]) as { device?: string };
+							if (data.device === "mps" || data.device === "cuda") dev = data.device;
+						} catch {
+							// fall through
+						}
 					}
+					res = { ok: true, device: dev };
 				}
-				resolve({ ok: true, device: "cpu" });
+				voiceProbeCache = { pyPath, pyMtimeMs, cfgMtimeMs, result: res, checkedAt: Date.now() };
+				resolve(res);
 			},
 		);
 	});
@@ -296,12 +372,14 @@ export async function getVoiceExtStatus(): Promise<VoiceExtStatus> {
 		if (!probeError) probeError = res.error ?? null;
 	}
 
+	const sizeBytes = await measureDirSizeAsync(managedVenvDir);
+
 	return {
 		installed,
 		source,
 		pythonPath,
 		device,
-		sizeBytes: measureDirSizeSafe(managedVenvDir),
+		sizeBytes,
 		installing: Boolean(voiceInstallProc),
 		step: voiceInstallProc ? voiceInstallStep : installed ? "done" : voiceInstallStep,
 		useMirror: cfg.useMirror !== false,
@@ -481,8 +559,9 @@ export async function installVoiceExtension(options?: {
 
 		// Step 3: Verify imports
 		voiceInstallStep = "verify";
+		invalidateVoiceExtCache();
 		emitVoiceExtEvent({ type: "step", step: "verify", message: "正在校验 PyTorch 与 F5-TTS…" });
-		const probe = await probeVoicePython(venvPython, 30_000);
+		const probe = await probeVoicePython(venvPython, 30_000, true);
 		if (!probe.ok) {
 			return await fail(`环境校验失败：${probe.error ?? "未知错误"}`);
 		}
@@ -492,6 +571,7 @@ export async function installVoiceExtension(options?: {
 			useMirror,
 			hfEndpoint: useMirror ? "https://hf-mirror.com" : "",
 		});
+		invalidateVoiceExtCache();
 		voiceInstallStep = "done";
 		voiceInstallError = null;
 		const status = await getVoiceExtStatus();
@@ -552,7 +632,7 @@ export async function linkVoicePython(
 	if (!fs.existsSync(target)) {
 		return { ok: false, error: `找不到文件：${target}` };
 	}
-	const probe = await probeVoicePython(target, 25_000);
+	const probe = await probeVoicePython(target, 25_000, true);
 	if (!probe.ok) {
 		return {
 			ok: false,
@@ -561,6 +641,7 @@ export async function linkVoicePython(
 	}
 	const cfg = readVoiceExtConfig();
 	writeVoiceExtConfig({ ...cfg, linkedPython: target });
+	invalidateVoiceExtCache();
 	voiceInstallError = null;
 	voiceInstallStep = "done";
 	return { ok: true, status: await getVoiceExtStatus() };
@@ -569,6 +650,7 @@ export async function linkVoicePython(
 export async function unlinkVoicePython(): Promise<{ ok: boolean; status: VoiceExtStatus }> {
 	const cfg = readVoiceExtConfig();
 	writeVoiceExtConfig({ ...cfg, linkedPython: "" });
+	invalidateVoiceExtCache();
 	voiceInstallStep = "idle";
 	voiceInstallError = null;
 	return { ok: true, status: await getVoiceExtStatus() };
@@ -585,12 +667,13 @@ export async function removeVoiceExtension(): Promise<{
 	try {
 		const venvDir = getManagedVenvDir();
 		if (fs.existsSync(venvDir)) {
-			fs.rmSync(venvDir, { recursive: true, force: true });
+			await fs.promises.rm(venvDir, { recursive: true, force: true });
 		}
 		const cfg = readVoiceExtConfig();
 		if (cfg.linkedPython?.startsWith(venvDir)) {
 			writeVoiceExtConfig({ ...cfg, linkedPython: "" });
 		}
+		invalidateVoiceExtCache();
 		voiceInstallStep = "idle";
 		voiceInstallError = null;
 		return { ok: true, status: await getVoiceExtStatus() };
@@ -609,6 +692,7 @@ export async function setVoiceExtMirror(useMirror: boolean): Promise<{
 		useMirror,
 		hfEndpoint: useMirror ? "https://hf-mirror.com" : "",
 	});
+	invalidateVoiceExtCache();
 	return { ok: true, status: await getVoiceExtStatus() };
 }
 
@@ -834,7 +918,22 @@ export function saveStudioHandoff(payload: {
 	}
 }
 
+export function prewarmStudioInBackground(delayMs = 2500): void {
+	if (prewarmTimer || childProc || startPromise) return;
+	prewarmTimer = setTimeout(() => {
+		prewarmTimer = null;
+		if (childProc || startPromise) return;
+		void ensureStudioRunning().catch(() => {
+			// Best-effort prewarm; StudioOverlay will surface real errors when explicitly opened
+		});
+	}, delayMs);
+}
+
 export async function shutdownStudio(): Promise<void> {
+	if (prewarmTimer) {
+		clearTimeout(prewarmTimer);
+		prewarmTimer = null;
+	}
 	await cancelVoiceInstall();
 	const proc = childProc;
 	childProc = null;

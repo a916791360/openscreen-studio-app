@@ -185,6 +185,7 @@
         "!.venv_tts/**",
         "!output/**",
         "!uploads/**",
+        "!cache/**",
         "!**/__pycache__/**",
         "!llm_config.json",
         "!pronunciation_custom.json",

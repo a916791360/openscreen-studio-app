@@ -67,8 +67,17 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			}
 			setBaseUrl(res.url);
 			const activeTheme = readDocumentTheme();
+			const nextOrigin = new URL(res.url).origin;
 			setInitialSrc((prev) => {
-				if (prev) return prev;
+				// Preserve existing iframe only if it points at the same live sidecar origin;
+				// if the sidecar restarted on a new port after a crash, reload seamlessly.
+				if (prev) {
+					try {
+						if (new URL(prev).origin === nextOrigin) return prev;
+					} catch {
+						// fall through and rebuild URL
+					}
+				}
 				const params = new URLSearchParams({ embedded: "1", desktopBar: "1", theme: activeTheme });
 				if (target?.videoPath) params.set("video", target.videoPath);
 				if (target?.handoffPath) params.set("handoff", target.handoffPath);
@@ -83,11 +92,34 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 	}, [target]);
 
 	useEffect(() => {
-		if (!open) return;
+		if (!open) {
+			// Pause hidden video/audio playback inside Studio iframe to free hardware decoders
+			if (initialSrc) {
+				iframeRef.current?.contentWindow?.postMessage(
+					{ type: "openscreen-studio:visibility", visible: false },
+					"*",
+				);
+			}
+			return;
+		}
 		if (!baseUrl) {
 			void startSidecar();
+			return;
 		}
-	}, [open, baseUrl, startSidecar]);
+		// Self-heal if sidecar crashed while overlay was hidden
+		const api = window.electronAPI?.studio;
+		if (!api) return;
+		void api
+			.getStatus()
+			.then((st) => {
+				if (!st?.running || st.url !== baseUrl) {
+					void startSidecar();
+				}
+			})
+			.catch(() => {
+				void startSidecar();
+			});
+	}, [open, baseUrl, initialSrc, startSidecar]);
 
 	// Push new video/project handoffs seamlessly into the already-loaded Studio iframe
 	useEffect(() => {
@@ -116,9 +148,19 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 		);
 	}, [initialSrc, theme]);
 
-	// Listen for messages from embedded Studio iframe
+	// Listen for messages from embedded Studio iframe (strictly scoped to live sidecar origin)
 	useEffect(() => {
+		const expectedOrigin = baseUrl
+			? (() => {
+					try {
+						return new URL(baseUrl).origin;
+					} catch {
+						return null;
+					}
+				})()
+			: null;
 		const onMessage = (event: MessageEvent) => {
+			if (expectedOrigin && event.origin !== expectedOrigin) return;
 			if (!event.data || typeof event.data !== "object") return;
 			const msg = event.data as {
 				type?: string;
@@ -186,7 +228,7 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 		};
 		window.addEventListener("message", onMessage);
 		return () => window.removeEventListener("message", onMessage);
-	}, [onClose]);
+	}, [onClose, baseUrl]);
 
 	// Forward live voice-extension installation progress/logs from Electron main to Studio iframe
 	useEffect(() => {

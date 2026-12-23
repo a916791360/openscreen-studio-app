@@ -74,7 +74,7 @@ import { setDisplaySleepBlocked } from "./recording/displaySleepBlocker";
 import { RecordingsDirManager } from "./recording/recordingsDirManager";
 import { offersStarPrompt, REPO_URL, storeReviewUrl } from "./star-prompt";
 import { registerSttIpc, shutdownStt } from "./stt";
-import { registerStudioIpc, shutdownStudio } from "./studioSidecar";
+import { prewarmStudioInBackground, registerStudioIpc, shutdownStudio } from "./studioSidecar";
 import { checkLatestRelease } from "./update-checker";
 import {
 	doNotTrack,
@@ -1625,4 +1625,6 @@ appReady?.then(async () => {
 	void showPermissionsWindowIfNeeded().catch((error) =>
 		console.warn("[permissions] could not read the permissions at launch:", error),
 	);
+	// Low-priority background prewarm so clicking "前往配音工作台" opens immediately
+	prewarmStudioInBackground(2500);
 });
