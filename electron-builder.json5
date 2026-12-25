@@ -438,7 +438,10 @@
       "nsis"
     ],
     "icon": "icons/icons/win/icon.ico",
-    "artifactName": "${productName}.Setup.${version}-${arch}.${ext}",
+    // Keep zero spaces in the Windows installer filename so local disk name, latest.yml url,
+    // and GitHub Release asset URL stay byte-for-byte identical (GitHub converts spaces to dots
+    // while electron-updater's GitHubProvider converts spaces to hyphens, causing 404s).
+    "artifactName": "OpenScreen-Studio-Setup-${version}-${arch}.${ext}",
     "extraResources": [
       {
         "from": "electron/native/bin",

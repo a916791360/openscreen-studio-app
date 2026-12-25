@@ -16,6 +16,7 @@ import { app } from "electron";
 import type { InstallChannel } from "./install-channel";
 import { ownsItsUpdates } from "./install-channel";
 import { requestMacMcpShutdown } from "./mcp/mac-update-shutdown";
+import { compareVersions } from "./update-checker";
 
 export type UpdateOutcome =
 	| { kind: "unsupported" }
@@ -68,9 +69,9 @@ export async function checkForSelfUpdate(channel: InstallChannel): Promise<Updat
 	try {
 		const autoUpdater = await getUpdater();
 		const result = await autoUpdater.checkForUpdates();
-		// null when no feed resolved; equal versions come back with no downloadPromise.
+		// null when no feed resolved; equal or older versions come back with no update to apply.
 		const version = result?.updateInfo?.version;
-		if (!version || version === app.getVersion()) return { kind: "current" };
+		if (!version || compareVersions(version, app.getVersion()) <= 0) return { kind: "current" };
 		return { kind: "downloaded", version };
 	} catch (error) {
 		// A missing or malformed feed is the expected failure on any release published before
@@ -92,7 +93,7 @@ export async function downloadSelfUpdate(): Promise<UpdateOutcome> {
 
 /** Where electron-builder's NSIS installer records an install: `Software\<UUID v5 of appId>`,
  *  under HKLM per machine and HKCU per user. auto-updater.test.ts pins it to the appId. */
-export const NSIS_INSTALL_KEY = "Software\\5b412b41-8d8b-5faf-b557-de4fe681e5fc";
+export const NSIS_INSTALL_KEY = "Software\\cf2038cf-c8b8-505b-a0dc-ffb1af8a711a";
 
 function nsisInstallStatus(hive: "HKLM" | "HKCU"): number | null {
 	const key = `${hive}\\${NSIS_INSTALL_KEY}`;

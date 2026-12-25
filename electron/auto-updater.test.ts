@@ -169,9 +169,11 @@ describe("self-update flow", () => {
 		expect(settingsWhenChecked).toEqual([false, false]);
 	});
 
-	it("reports current when the feed offers the running version", async () => {
+	it("reports current when the feed offers the running or an older version", async () => {
 		mocks.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: "1.9.2" } });
 		await expect(checkForSelfUpdate("appimage")).resolves.toEqual({ kind: "current" });
+		mocks.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: "1.9.0" } });
+		await expect(checkForSelfUpdate("nsis")).resolves.toEqual({ kind: "current" });
 	});
 
 	it("reports current when no feed resolves, rather than claiming an update", async () => {

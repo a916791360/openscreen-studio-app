@@ -823,11 +823,13 @@ async function runBackgroundUpdateCheck() {
 	updateCheckInFlight = true;
 	try {
 		const outcome = await probeSelfUpdate();
-		if (outcome.kind === "failed") {
-			// A broken updater or a missing feed. The release lookup does not go through
-			// electron-updater, so the user is still pointed at the release page instead of being
-			// left on this version for good.
-			console.warn("[updates] background self-update probe failed", outcome.error.message);
+		if (outcome.kind === "failed" || outcome.kind === "unsupported") {
+			// A broken updater, ad-hoc macOS build without a Squirrel feed, or missing feed.
+			// The release lookup does not go through electron-updater, so the user is still
+			// pointed at the release page instead of being left on this version for good.
+			if (outcome.kind === "failed") {
+				console.warn("[updates] background self-update probe failed", outcome.error.message);
+			}
 			const release = await checkLatestRelease({
 				currentVersion: app.getVersion(),
 				fetchLatest: (url, init) => net.fetch(url, init),

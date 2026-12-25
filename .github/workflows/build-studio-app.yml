@@ -198,8 +198,8 @@ jobs:
         with:
           name: openscreen-studio-windows-x64
           path: |
-            release/*/*.Setup.*.exe
-            release/*/*.Setup.*.exe.blockmap
+            release/*/OpenScreen-Studio-Setup-*.exe
+            release/*/OpenScreen-Studio-Setup-*.exe.blockmap
             release/*/latest.yml
           if-no-files-found: error
           retention-days: 30
