@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 import numpy as np
+from subproc_utils import hidden_subprocess_kwargs
 
 # 动态确保当前虚拟环境 site-packages 在优先搜索路径 (同时兼容 macOS/Linux 与 Windows)
 BASE_DIR = Path(__file__).resolve().parent
@@ -392,7 +393,13 @@ class F5TTSEngine:
             "-b:a", "192k",
             str(output_audio),
         ]
-        subprocess.run(ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(
+            ffmpeg_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            **hidden_subprocess_kwargs(),
+        )
         if temp_wav.exists():
             temp_wav.unlink(missing_ok=True)
 

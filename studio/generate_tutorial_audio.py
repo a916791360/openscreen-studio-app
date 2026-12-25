@@ -25,6 +25,7 @@ import shutil
 import sys
 import os
 from pathlib import Path
+from subproc_utils import hidden_subprocess_kwargs
 
 # 常用高质量中文自然语音
 VOICES = {
@@ -38,7 +39,7 @@ VOICES = {
 def check_dependencies():
     """检查 uv / uvx 和 ffmpeg 是否可用"""
     try:
-        subprocess.run(["ffmpeg", "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(["ffmpeg", "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, **hidden_subprocess_kwargs())
     except Exception:
         print("⚠️ 提示: 未检测到 ffmpeg，音视频合并功能可能受限。")
 
@@ -65,7 +66,7 @@ def generate_tts(text_content: str, output_prefix: Path, voice_id: str, rate: st
         "--write-subtitles", str(vtt_path),
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, **hidden_subprocess_kwargs())
     if res.returncode != 0:
         print(f"❌ 配音生成失败: {res.stderr}")
         sys.exit(1)
@@ -152,7 +153,7 @@ def merge_video_audio(video_path: Path, audio_path: Path, srt_path: Path, output
             str(output_video)
         ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, **hidden_subprocess_kwargs())
     if res.returncode == 0:
         print(f"🎉 最终教程视频合成完成: {output_video}")
     else:

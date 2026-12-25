@@ -607,6 +607,7 @@ interface Window {
 				status: import("./studioSidecar").VoiceExtStatus;
 			}>;
 			voiceExtOpenDir: () => Promise<{ ok: boolean; path: string }>;
+			revealFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
 			onVoiceExtEvent: (
 				callback: (event: import("./studioSidecar").VoiceExtEvent) => void,
 			) => () => void;

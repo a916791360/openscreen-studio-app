@@ -304,32 +304,53 @@ export function NewEditorShell() {
 	const [studioOpen, setStudioOpen] = useState(false);
 	const [studioTarget, setStudioTarget] = useState<StudioHandoffTarget | null>(null);
 	const studioNonceRef = useRef(0);
+	const lastExportedRef = useRef<{ projectId: string; videoPath: string } | null>(null);
 
 	const openStudioWithHandoff = useCallback(
 		async (exportedVideoPath?: string) => {
 			studioNonceRef.current += 1;
 			const nonce = studioNonceRef.current;
+			const curProjectId = document?.project?.id ?? projectId ?? "";
+			if (exportedVideoPath) {
+				lastExportedRef.current = { projectId: curProjectId, videoPath: exportedVideoPath };
+			}
+			const effectiveVideoPath =
+				exportedVideoPath ??
+				(lastExportedRef.current &&
+				curProjectId &&
+				lastExportedRef.current.projectId === curProjectId
+					? lastExportedRef.current.videoPath
+					: null);
+			const primaryAsset = document
+				? (document.assets.find((a) => a.id === document.project.primaryAssetId) ??
+					document.assets.find((a) => Boolean(a.originalPath)) ??
+					document.assets[0])
+				: null;
+			const rawVideoPath = primaryAsset?.originalPath ?? null;
 			let handoffPath: string | null = null;
 			if (document && window.electronAPI?.studio?.saveHandoff) {
 				const saved = await window.electronAPI.studio.saveHandoff({
 					document,
 					projectTitle: document.project?.title ?? null,
-					exportedVideoPath: exportedVideoPath ?? null,
+					exportedVideoPath: effectiveVideoPath,
 				});
 				if (saved?.ok && saved.handoffPath) {
 					handoffPath = saved.handoffPath;
 				}
 			}
 			setStudioTarget({
-				videoPath: exportedVideoPath ?? null,
+				videoPath: effectiveVideoPath,
 				handoffPath,
-				isExported: Boolean(exportedVideoPath),
+				isExported: Boolean(effectiveVideoPath),
+				hasProject: Boolean(document && rawVideoPath),
+				projectTitle: document?.project?.title ?? null,
+				rawVideoPath,
 				nonce,
 			});
 			setExportOpen(false);
 			setStudioOpen(true);
 		},
-		[document],
+		[document, projectId],
 	);
 	const [unsavedPrompt, setUnsavedPrompt] = useState<{
 		action: "close" | "new" | "open" | "record";
@@ -2022,9 +2043,23 @@ export function NewEditorShell() {
 				open={exportOpen}
 				onClose={() => setExportOpen(false)}
 				document={document}
+				onExported={(videoPath) => {
+					const curProjectId = document?.project?.id ?? projectId ?? "";
+					if (curProjectId) {
+						lastExportedRef.current = { projectId: curProjectId, videoPath };
+					}
+				}}
 				onSendToStudio={(videoPath) => void openStudioWithHandoff(videoPath)}
 			/>
-			<StudioOverlay open={studioOpen} target={studioTarget} onClose={() => setStudioOpen(false)} />
+			<StudioOverlay
+				open={studioOpen}
+				target={studioTarget}
+				onClose={() => setStudioOpen(false)}
+				onOpenExport={() => {
+					setStudioOpen(false);
+					setExportOpen(true);
+				}}
+			/>
 			<AddAudioLayerDialog
 				open={voiceoverFlow !== null}
 				maxDurationSec={voiceoverFlow?.maxDurationSec ?? 0}

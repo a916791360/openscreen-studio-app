@@ -18,7 +18,7 @@ permissions:
 jobs:
   build-macos-arm64:
     name: macOS Apple Silicon (arm64) DMG
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -135,6 +135,8 @@ jobs:
           mkdir -p "$STAGING"
           cp -R "$APP" "$STAGING/"
           ln -s /Applications "$STAGING/Applications"
+          cp scripts/macos-dmg-unlock-helper.command "$STAGING/首次打不开点我修复.command"
+          chmod +x "$STAGING/首次打不开点我修复.command"
 
           hdiutil create \
             -srcfolder "$STAGING" \

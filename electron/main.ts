@@ -74,7 +74,12 @@ import { setDisplaySleepBlocked } from "./recording/displaySleepBlocker";
 import { RecordingsDirManager } from "./recording/recordingsDirManager";
 import { offersStarPrompt, REPO_URL, storeReviewUrl } from "./star-prompt";
 import { registerSttIpc, shutdownStt } from "./stt";
-import { prewarmStudioInBackground, registerStudioIpc, shutdownStudio } from "./studioSidecar";
+import {
+	notifyStudioRecordingsDirChanged,
+	prewarmStudioInBackground,
+	registerStudioIpc,
+	shutdownStudio,
+} from "./studioSidecar";
 import { checkLatestRelease } from "./update-checker";
 import {
 	doNotTrack,
@@ -170,6 +175,7 @@ async function ensureRecordingsDir() {
  */
 export async function setRecordingsDir(customDir: string | null): Promise<string> {
 	RECORDINGS_DIR = await recordingsDirManager.setDir(customDir);
+	void notifyStudioRecordingsDirChanged(RECORDINGS_DIR);
 	return RECORDINGS_DIR;
 }
 
@@ -1596,7 +1602,7 @@ appReady?.then(async () => {
 	registerSttIpc(ipcMain);
 
 	// Integrated OpenScreen Studio Python sidecar (voiceover / bilingual dock / polyphones).
-	registerStudioIpc(ipcMain);
+	registerStudioIpc(ipcMain, () => RECORDINGS_DIR);
 
 	await loadAndRegisterGlobalShortcut(showMainWindow);
 

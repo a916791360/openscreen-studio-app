@@ -158,9 +158,16 @@ interface ExportDialogProps {
 	onClose: () => void;
 	document: AxcutDocument | null;
 	onSendToStudio?: (videoPath: string) => void;
+	onExported?: (videoPath: string) => void;
 }
 
-export function ExportDialog({ open, onClose, document, onSendToStudio }: ExportDialogProps) {
+export function ExportDialog({
+	open,
+	onClose,
+	document,
+	onSendToStudio,
+	onExported,
+}: ExportDialogProps) {
 	const t = useScopedT("editor");
 	const ts = useScopedT("settings");
 	// No usable GPU: the export still applies every effect (output is identical), it
@@ -459,6 +466,9 @@ export function ExportDialog({ open, onClose, document, onSendToStudio }: Export
 					if (activeExport.current !== job) return;
 				}
 				setSavedPath(pickedPath);
+				if (format === "mp4") {
+					onExported?.(pickedPath);
+				}
 				setPhase("done");
 				// Reported after the export succeeded, so a cancelled or failed run never counts.
 				// Main owns the whole decision; a failure here simply means no ask, which is the

@@ -724,6 +724,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		voiceExtSetMirror: (useMirror: boolean) =>
 			ipcRenderer.invoke("studio:voice-ext-set-mirror", useMirror),
 		voiceExtOpenDir: () => ipcRenderer.invoke("studio:voice-ext-open-dir"),
+		revealFile: (filePath: string) => ipcRenderer.invoke("studio:reveal-file", filePath),
 		onVoiceExtEvent: (callback: (event: import("./studioSidecar").VoiceExtEvent) => void) => {
 			const listener = (_e: unknown, event: import("./studioSidecar").VoiceExtEvent) =>
 				callback(event);

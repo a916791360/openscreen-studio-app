@@ -96,11 +96,17 @@ from pronunciation_dict import (
     apply_edge_tts_pronunciation,
     restore_srt_after_edge_tts,
 )
+from subproc_utils import (
+    ensure_windows_fontconfig_env,
+    hidden_subprocess_kwargs,
+    terminate_process_tree,
+)
 
 PORT = int(os.environ.get("PORT", 8765))
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("OPENSCREEN_STUDIO_DATA_DIR") or BASE_DIR)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+ensure_windows_fontconfig_env(DATA_DIR)
 STUDIO_VERSION = "4.0.0"
 STUDIO_AUTH_TOKEN = os.environ.get("OPENSCREEN_STUDIO_TOKEN", "").strip()
 REGISTERED_MEDIA_FILES = OrderedDict()
@@ -214,7 +220,12 @@ def check_custom_tts_available(force: bool = False) -> tuple:
             if (now - _TTS_AVAIL_CACHE["ts"]) < ttl:
                 return _TTS_AVAIL_CACHE["ok"], _TTS_AVAIL_CACHE["msg"]
     try:
-        res = subprocess.run([py_bin, "-c", "import torch, f5_tts"], capture_output=True, timeout=25)
+        res = subprocess.run(
+            [py_bin, "-c", "import torch, f5_tts"],
+            capture_output=True,
+            timeout=25,
+            **hidden_subprocess_kwargs(),
+        )
         if res.returncode != 0:
             ok, msg = False, "尚未安装专属声音克隆引擎 (PyTorch + F5-TTS)。请点击音色卡片右上角「管理克隆音色 → 扩展引擎」一键安装或关联已有环境，或先使用内置标准音色。"
         else:
@@ -252,39 +263,7 @@ _ACTIVE_PROCS = set()
 
 
 def _popen_group_kwargs() -> dict:
-    if sys.platform == "win32":
-        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-    return {"start_new_session": True}
-
-
-def terminate_process_tree(proc: subprocess.Popen) -> None:
-    if not proc or proc.poll() is not None:
-        return
-    try:
-        if sys.platform == "win32":
-            proc.terminate()
-        else:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except Exception:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-    try:
-        proc.wait(timeout=2.0)
-        return
-    except Exception:
-        pass
-    try:
-        if sys.platform == "win32":
-            proc.kill()
-        else:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    return hidden_subprocess_kwargs(new_group=True)
 
 
 def run_tracked_subprocess(
@@ -293,6 +272,7 @@ def run_tracked_subprocess(
     timeout: float = 600.0,
     cancel_event: threading.Event = None,
     job_record: dict = None,
+    cwd: str = None,
 ) -> subprocess.CompletedProcess:
     """带进程组追踪、实时取消与超时清理的子进程执行器，杜绝退出/取消时遗留孤儿 ffmpeg/python 进程"""
     if cancel_event and cancel_event.is_set():
@@ -300,6 +280,7 @@ def run_tracked_subprocess(
 
     proc = subprocess.Popen(
         cmd,
+        cwd=cwd,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -599,7 +580,11 @@ def detect_hw_video_encoder() -> tuple:
 
     try:
         enc_out = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            **hidden_subprocess_kwargs(),
         ).stdout or ""
     except Exception:
         enc_out = ""
@@ -627,7 +612,13 @@ def detect_hw_video_encoder() -> tuple:
                 "-f", "lavfi", "-i", "color=c=black:s=160x90:d=0.04",
                 "-frames:v", "1", *v_args, "-f", "null", "-",
             ]
-            pr = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=6)
+            pr = subprocess.run(
+                probe_cmd,
+                capture_output=True,
+                text=True,
+                timeout=6,
+                **hidden_subprocess_kwargs(),
+            )
             if pr.returncode == 0:
                 chosen = (name, v_args)
                 break
@@ -647,6 +638,145 @@ CUSTOM_VOICE_DIR = DATA_DIR / "custom_voice"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 CUSTOM_VOICE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _dir_bytes_safe(root: Path) -> int:
+    total = 0
+    if not root.exists():
+        return 0
+    try:
+        for p in root.rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    total += p.stat().st_size
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+def _protected_output_names(keep_projects: int = 5) -> set:
+    keep = set()
+    if OUTPUT_DIR.exists():
+        projs = sorted(OUTPUT_DIR.glob("project_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for pf in projs[:keep_projects]:
+            keep.add(pf.name)
+            try:
+                pdata = json.loads(pf.read_text(encoding="utf-8"))
+                rid = str(pdata.get("runId") or "").strip()
+                if rid:
+                    for cand in (
+                        f"tutorial_{rid}_final.mp4",
+                        f"tutorial_{rid}.mp3",
+                        f"tutorial_{rid}.srt",
+                        f"tutorial_{rid}.ass",
+                        f"checkgrid_{rid}.jpg",
+                    ):
+                        keep.add(cand)
+            except Exception:
+                pass
+    # 永远保留已添加克隆音色的试听样音，避免清理后需要重新渲染
+    for cv in read_custom_voices_raw():
+        svid = safe_voice_id(cv.get("id") or "")
+        if svid:
+            keep.add(f"preview_{svid}.mp3")
+            keep.add(f"preview_{svid}.srt")
+    return keep
+
+
+def compute_studio_storage_stats() -> dict:
+    output_bytes = _dir_bytes_safe(OUTPUT_DIR)
+    uploads_bytes = _dir_bytes_safe(UPLOADS_DIR)
+    tts_seg_dir = DATA_DIR / "cache" / "tts_segments"
+    cache_bytes = _dir_bytes_safe(tts_seg_dir)
+    scene_cache = DATA_DIR / "cache" / "scene_cuts_cache.json"
+    if scene_cache.is_file():
+        try:
+            cache_bytes += scene_cache.stat().st_size
+        except Exception:
+            pass
+
+    keep_names = _protected_output_names(keep_projects=5)
+    reclaim_output = 0
+    if OUTPUT_DIR.exists():
+        for f in OUTPUT_DIR.iterdir():
+            if f.is_file() and f.name not in keep_names:
+                try:
+                    reclaim_output += f.stat().st_size
+                except Exception:
+                    pass
+    reclaim_total = reclaim_output + uploads_bytes + cache_bytes
+    return {
+        "outputBytes": output_bytes,
+        "uploadsBytes": uploads_bytes,
+        "cacheBytes": cache_bytes,
+        "totalBytes": output_bytes + uploads_bytes + cache_bytes,
+        "reclaimableBytes": reclaim_total,
+    }
+
+
+def cleanup_studio_storage(active_video_path: str = "", keep_projects: int = 5) -> dict:
+    freed = 0
+    removed = 0
+    keep_names = _protected_output_names(keep_projects=keep_projects)
+    active_resolved = ""
+    if active_video_path:
+        try:
+            active_resolved = str(Path(active_video_path).resolve())
+        except Exception:
+            active_resolved = active_video_path
+
+    # 1. 清理超出最近 keep_projects 个项目的旧成片与临时文件
+    if OUTPUT_DIR.exists():
+        for f in list(OUTPUT_DIR.iterdir()):
+            if not f.is_file() or f.name in keep_names:
+                continue
+            try:
+                sz = f.stat().st_size
+                f.unlink()
+                freed += sz
+                removed += 1
+            except Exception:
+                pass
+
+    # 2. 清理未在使用的历史导入视频副本
+    if UPLOADS_DIR.exists():
+        for f in list(UPLOADS_DIR.iterdir()):
+            if not f.is_file():
+                continue
+            try:
+                if active_resolved and str(f.resolve()) == active_resolved:
+                    continue
+                sz = f.stat().st_size
+                f.unlink()
+                freed += sz
+                removed += 1
+            except Exception:
+                pass
+
+    # 3. 清理可重建的语音片段 WAV 与画面切点缓存（保留双语翻译缓存与克隆参考录音）
+    tts_seg_dir = DATA_DIR / "cache" / "tts_segments"
+    if tts_seg_dir.exists():
+        for f in list(tts_seg_dir.glob("*.wav")):
+            try:
+                sz = f.stat().st_size
+                f.unlink()
+                freed += sz
+                removed += 1
+            except Exception:
+                pass
+    scene_cache = DATA_DIR / "cache" / "scene_cuts_cache.json"
+    if scene_cache.is_file():
+        try:
+            sz = scene_cache.stat().st_size
+            scene_cache.unlink()
+            freed += sz
+            removed += 1
+        except Exception:
+            pass
+
+    return {"freedBytes": freed, "removedCount": removed}
 
 CUSTOM_PREVIEW_LOCK = threading.Lock()
 CUSTOM_PREVIEW_JOBS = {}
@@ -834,6 +964,7 @@ def transcode_custom_ref_audio(voice_id: str, filename: str, audio_b64: str, out
                 str(tmp_out),
             ],
             capture_output=True, text=True, timeout=45,
+            **hidden_subprocess_kwargs(),
         )
         if conv.returncode != 0 or not tmp_out.exists():
             raise RuntimeError("音频转码失败，请确认文件未损坏")
@@ -1267,6 +1398,21 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
     </div>
   </header>
 
+  <!-- Unexported Editor Project Guidance Banner -->
+  <div id="editor-handoff-banner" style="display: none; max-width: 1440px; margin: 16px auto -4px; padding: 0 24px;">
+    <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 11px 16px; border-radius: var(--r-card); background: var(--bg-surface); border: 1px solid var(--color-accent-border); box-shadow: var(--card-shadow);">
+      <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;">
+        <span class="tag tag-active mono">编辑器工程未导出</span>
+        <span id="editor-handoff-banner-text" style="font-size: 12.5px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">当前编辑器工程尚未导出带运镜成片，建议先导出再配音。</span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+        <button type="button" class="btn btn-sm btn-primary" onclick="requestEditorExportFromBanner()">去导出带运镜成片</button>
+        <button type="button" class="btn btn-sm" id="btn-load-raw-from-banner" onclick="loadRawClipFromBanner()">直接载入原片配音</button>
+        <button type="button" class="btn btn-sm" onclick="dismissEditorHandoffBanner()" aria-label="忽略提示">✕</button>
+      </div>
+    </div>
+  </div>
+
   <main class="workbench-grid">
     <!-- LEFT COLUMN: Video Monitor & Ingestion -->
     <div style="display: flex; flex-direction: column; gap: 20px; min-width: 0;">
@@ -1338,12 +1484,17 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
       <!-- Video Library Drawer -->
       <section class="card" style="padding: 16px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 6px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px;">
           <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">录屏媒体库</span>
-          <button class="btn btn-sm" onclick="fetchRecordings()">
-            <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-            <span>刷新</span>
-          </button>
+          <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+            <button type="button" class="btn btn-sm" id="btn-cleanup-storage" onclick="cleanupStudioStorage()" title="清理旧成片、历史导入副本与临时语音缓存（保留最近 5 个项目与全部克隆音色）">
+              <span id="storage-cleanup-label">清理缓存</span>
+            </button>
+            <button class="btn btn-sm" onclick="fetchRecordings()">
+              <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+              <span>刷新</span>
+            </button>
+          </div>
         </div>
         <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.5;">
           自动读取下载目录的 OpenScreen 导出成片与已导入视频，点击直接切换载入
@@ -1513,7 +1664,8 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
             <span class="mono" id="result-filename-badge" style="font-size: 11px; color: var(--text-secondary);"></span>
             <span class="tag mono" id="result-bilingual-badge" style="display: none; font-size: 10px;"></span>
           </div>
-          <div style="display: flex; gap: 8px;">
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" id="btn-reveal-video" class="btn btn-sm" onclick="revealResultVideoInFolder()" style="display: none;">打开所在文件夹</button>
             <a id="btn-dl-srt" href="#" download class="btn btn-sm">下载字幕 (SRT)</a>
             <a id="btn-dl-mp3" href="#" download class="btn btn-sm">下载音频 (MP3)</a>
             <a id="btn-dl-video" href="#" download class="btn btn-sm btn-primary">下载成片 (MP4)</a>
@@ -1529,7 +1681,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           </div>
           <div id="sync-check-warnings" style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;"></div>
           <div id="sync-check-grid-wrap" style="display: none;">
-            <a id="sync-check-grid-link" href="#" target="_blank" title="点击新窗口查看大图核验每一帧字幕">
+            <a id="sync-check-grid-link" href="#" onclick="openGridLightbox(event)" title="点击放大查看高清核验图（按 Esc 关闭）" style="display: block;">
               <img id="sync-check-grid-img" src="" alt="分镜卡点自检九宫格" style="width: 100%; border-radius: var(--r-card); border: 1px solid var(--border-default); cursor: zoom-in;">
             </a>
           </div>
@@ -1538,6 +1690,19 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
 
     </div>
   </main>
+
+  <!-- In-Page Sync Grid Lightbox Modal (avoids broken target=_blank popups in Electron) -->
+  <div id="grid-lightbox-modal" onclick="if(event.target===this) closeGridLightbox()" style="position: fixed; inset: 0; background: var(--backdrop-picker); backdrop-filter: blur(6px); display: none; z-index: 1080; align-items: center; justify-content: center; padding: 24px;">
+    <div class="card" style="max-width: 94vw; max-height: 92vh; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border-default);">
+      <div class="card-header" style="padding: 10px 16px;">
+        <span style="font-weight: 600; font-size: 12.5px; color: var(--text-primary);">分镜卡点自检九宫格（高清核验）</span>
+        <button type="button" class="btn btn-sm" onclick="closeGridLightbox()">✕ 关闭</button>
+      </div>
+      <div style="padding: 12px; overflow: auto; background: var(--bg-well); display: flex; justify-content: center;">
+        <img id="grid-lightbox-img" src="" alt="高清核验图" style="max-width: 100%; max-height: calc(92vh - 80px); object-fit: contain; border-radius: var(--r-control);">
+      </div>
+    </div>
+  </div>
 
   <!-- LLM & Prompt Control Modal -->
   <div id="llm-modal" style="position: fixed; inset: 0; background: var(--backdrop-modal); backdrop-filter: blur(5px); display: none; z-index: 999; align-items: center; justify-content: center; padding: 20px;">
@@ -1963,11 +2128,135 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
       }
     }
 
+    let _pendingEditorContext = null;
+    window._lastResultFilePath = '';
+
+    function showEditorHandoffBanner(ctx) {
+      _pendingEditorContext = ctx || null;
+      const bar = document.getElementById('editor-handoff-banner');
+      const txt = document.getElementById('editor-handoff-banner-text');
+      const rawBtn = document.getElementById('btn-load-raw-from-banner');
+      if (!bar || !txt) return;
+      if (!ctx || !ctx.hasProject) {
+        bar.style.display = 'none';
+        return;
+      }
+      const title = ctx.projectTitle ? `「${ctx.projectTitle}」` : '';
+      txt.textContent = `编辑器工程${title}尚未导出带运镜成片：先导出可保留运镜与背景，也可直接载入原片快速配音。`;
+      if (rawBtn) {
+        rawBtn.style.display = ctx.rawVideoPath ? 'inline-flex' : 'none';
+      }
+      bar.style.display = 'block';
+    }
+
+    function dismissEditorHandoffBanner() {
+      const bar = document.getElementById('editor-handoff-banner');
+      if (bar) bar.style.display = 'none';
+    }
+
+    function requestEditorExportFromBanner() {
+      dismissEditorHandoffBanner();
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'openscreen-studio:open-export' }, '*');
+      }
+    }
+
+    async function loadRawClipFromBanner() {
+      if (!_pendingEditorContext || !_pendingEditorContext.rawVideoPath) return;
+      const ctx = _pendingEditorContext;
+      dismissEditorHandoffBanner();
+      await loadDesktopHandoff(ctx.rawVideoPath, ctx.handoffPath || '', false);
+    }
+
+    function revealResultVideoInFolder() {
+      if (!window._lastResultFilePath || !IS_EMBEDDED_DESKTOP || !window.parent || window.parent === window) return;
+      window.parent.postMessage({ type: 'openscreen-studio:reveal-file', path: window._lastResultFilePath }, '*');
+    }
+
+    function openGridLightbox(event) {
+      if (event) event.preventDefault();
+      const src = document.getElementById('sync-check-grid-img')?.src || '';
+      if (!src) return;
+      const modal = document.getElementById('grid-lightbox-modal');
+      const img = document.getElementById('grid-lightbox-img');
+      if (img) img.src = src;
+      if (modal) modal.style.display = 'flex';
+    }
+
+    function closeGridLightbox() {
+      const modal = document.getElementById('grid-lightbox-modal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeGridLightbox();
+    });
+
+    async function refreshStorageStats() {
+      const lbl = document.getElementById('storage-cleanup-label');
+      if (!lbl) return;
+      try {
+        const res = await fetch('/api/storage-stats');
+        if (!res.ok) return;
+        const st = await res.json();
+        const total = Number(st.totalBytes || 0);
+        if (total >= 50 * 1024 * 1024) {
+          lbl.textContent = `清理缓存 (${formatBytesHuman(total)})`;
+        } else {
+          lbl.textContent = '清理缓存';
+        }
+      } catch (e) {}
+    }
+
+    async function cleanupStudioStorage() {
+      const btn = document.getElementById('btn-cleanup-storage');
+      if (btn) btn.disabled = true;
+      try {
+        const stRes = await fetch('/api/storage-stats');
+        const st = stRes.ok ? await stRes.json() : { totalBytes: 0, reclaimableBytes: 0 };
+        const recBytes = Number(st.reclaimableBytes || 0);
+        if (recBytes < 1024 * 1024) {
+          alert('当前缓存占用很小，暂无可清理的历史文件（默认保留最近 5 个项目快照与全部克隆音色）。');
+          return;
+        }
+        const ok = confirm(
+          `确认清理历史缓存约 ${formatBytesHuman(recBytes)}？\n\n` +
+          `将清理：超过最近 5 个项目的旧成片与临时文件、未在使用的导入视频副本及可重建语音片段缓存。\n` +
+          `不会删除：你的声音克隆模型、专属参考录音、多音字词典、大模型配置及最近 5 个历史项目。`
+        );
+        if (!ok) return;
+        const res = await fetch('/api/storage-cleanup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ activeVideoPath: activeVideoPath || '' }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw new Error(data.error || '清理失败');
+        alert(`已释放 ${formatBytesHuman(data.freedBytes || 0)} 磁盘空间（删除 ${data.removedCount || 0} 个旧文件）。`);
+        await Promise.all([refreshStorageStats(), fetchRecordings(), fetchHistoryProjects()]);
+      } catch (e) {
+        alert('清理失败: ' + (e && e.message ? e.message : '未知错误'));
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     window.addEventListener('message', async (event) => {
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'openscreen-studio:load-handoff' && msg.videoPath) {
-        await loadDesktopHandoff(msg.videoPath, msg.handoffPath || '', msg.isExported !== false);
+        dismissEditorHandoffBanner();
+        const loaded = await loadDesktopHandoff(msg.videoPath, msg.handoffPath || '', msg.isExported !== false);
+        if (!loaded && msg.rawVideoPath) {
+          showEditorHandoffBanner({
+            hasProject: true,
+            projectTitle: msg.projectTitle || '',
+            rawVideoPath: msg.rawVideoPath,
+            handoffPath: msg.handoffPath || '',
+          });
+        }
+      } else if (msg.type === 'openscreen-studio:editor-context') {
+        showEditorHandoffBanner(msg);
       } else if (msg.type === 'openscreen-studio:load-history' && msg.idx !== undefined) {
         await loadHistoryProject(String(msg.idx));
       } else if (msg.type === 'openscreen-studio:voice-ext-res' && msg.reqId) {
@@ -2014,6 +2303,7 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
         loadVoices(),
         fetchHistoryProjects(),
         loadPronunciationDict(),
+        refreshStorageStats(),
       ];
       if (paramVideo) {
         initTasks.push(loadDesktopHandoff(paramVideo, paramHandoff, true).then(() => fetchRecordings()));
@@ -2942,6 +3232,9 @@ HTML_WORKBENCH = r"""<!DOCTYPE html>
           deck.style.display = 'block';
           const authFinalUrl = withStudioToken(proj.finalVideoUrl);
           player.src = authFinalUrl;
+          window._lastResultFilePath = proj.finalVideoPath || '';
+          const revealBtn = document.getElementById('btn-reveal-video');
+          if (revealBtn) revealBtn.style.display = (IS_EMBEDDED_DESKTOP && window._lastResultFilePath) ? 'inline-flex' : 'none';
           if (badge) badge.innerText = (proj.videoName || '历史项目') + ' (历史回载)';
           document.getElementById('btn-dl-video').href = authFinalUrl;
           document.getElementById('btn-dl-mp3').href = proj.audioUrl ? withStudioToken(proj.audioUrl) : '#';
@@ -4442,9 +4735,13 @@ ${p.hint}
         document.getElementById('btn-dl-video').download = data.videoName;
         document.getElementById('btn-dl-mp3').href = authAudioUrl;
         document.getElementById('btn-dl-srt').href = authSrtUrl;
+        window._lastResultFilePath = data.videoPath || '';
+        const revealBtn = document.getElementById('btn-reveal-video');
+        if (revealBtn) revealBtn.style.display = (IS_EMBEDDED_DESKTOP && window._lastResultFilePath) ? 'inline-flex' : 'none';
 
         renderSyncCheckReport(data.phaseMetrics || [], data.gridUrl || '');
         fetchHistoryProjects();
+        refreshStorageStats();
 
         // 若九宫格正在后台异步生成，轻量轮询最多 20 秒自动补显（受全局句柄与序号保护，防旧任务覆盖）
         clearActiveGridTimer();
@@ -4567,6 +4864,16 @@ ${p.hint}
 </body>
 </html>"""
 
+def _edge_tts_extra_args() -> list:
+    args = ["--no-progress"]
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            args.extend(["--proxy", val])
+            break
+    return args
+
+
 def get_edge_tts_cmd():
     """获取 edge-tts 执行命令 (优先当前内置 Python 模块，再回退本地 .venv 与系统 PATH)"""
     try:
@@ -4627,13 +4934,18 @@ def get_video_resolution(file_path) -> tuple:
         if shutil.which("ffprobe"):
             res = subprocess.run(
                 ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(file_path)],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, timeout=5,
+                **hidden_subprocess_kwargs(),
             )
             parts = res.stdout.strip().split("x")
             if len(parts) == 2:
                 dims = (int(parts[0]), int(parts[1]))
         if dims == (0, 0) and shutil.which("ffmpeg"):
-            res = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(file_path)], capture_output=True, text=True, timeout=5)
+            res = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-i", str(file_path)],
+                capture_output=True, text=True, timeout=5,
+                **hidden_subprocess_kwargs(),
+            )
             m = re.search(r"Video:.*?,\s*(\d{3,5})x(\d{3,5})", res.stderr or "")
             if m:
                 dims = (int(m.group(1)), int(m.group(2)))
@@ -4678,6 +4990,7 @@ def _execute_render_job(job: dict, data: dict) -> None:
     global _ACTIVE_RENDER_JOB_ID
     cancel_ev = job["cancel_event"]
     aligned_wav_path = None
+    edge_txt_path = None
 
     def _check_cancel():
         if cancel_ev.is_set():
@@ -4763,12 +5076,15 @@ def _execute_render_job(job: dict, data: dict) -> None:
                 edge_tts_text, edge_restore_pairs = script, []
             else:
                 edge_tts_text, edge_restore_pairs = apply_edge_tts_pronunciation(script)
+            edge_txt_path = prefix.with_suffix(".edge.txt")
+            edge_txt_path.write_text(edge_tts_text, encoding="utf-8")
             tts_cmd = get_edge_tts_cmd() + [
                 "--voice", voice_entry["voice_id"],
-                "--text", edge_tts_text,
+                "--file", str(edge_txt_path),
                 "--rate", rate,
                 "--write-media", str(audio_path),
-                "--write-subtitles", str(srt_path)
+                "--write-subtitles", str(srt_path),
+                *_edge_tts_extra_args(),
             ]
             try:
                 tts_res = run_tracked_subprocess(tts_cmd, timeout=120, cancel_event=cancel_ev, job_record=job)
@@ -4904,28 +5220,31 @@ def _execute_render_job(job: dict, data: dict) -> None:
             v_filters.insert(0, "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=#0d1117")
 
         sub_filter_str = ""
+        # 使用相对于 OUTPUT_DIR 的纯 ASCII 文件名（如 tutorial_123.ass），配合 cwd=OUTPUT_DIR，
+        # 彻底免疫 Windows 盘符冒号 (C:)、反斜杠、单引号及中文用户名路径引发的 libass 滤镜解析报错。
         if burn_subs and use_ass_file and ass_path.exists():
-            escaped_ass = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-            sub_filter_str = f"subtitles='{escaped_ass}'"
+            sub_filter_str = f"subtitles={ass_path.name}"
         elif burn_subs and srt_path.exists():
-            escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
             sub_font = get_subtitle_font()
             if subtitle_dock and dock_pad_filter:
                 dock_fs = round(min(9.8, float(font_size) * 0.92), 1)
                 sub_filter_str = (
-                    f"subtitles='{escaped_srt}':force_style="
+                    f"subtitles={srt_path.name}:force_style="
                     f"'Fontname={sub_font},FontSize={dock_fs},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
                     f"BackColour=&H00000000,BorderStyle=1,Outline=0.3,Shadow=0.6,MarginV=8'"
                 )
             else:
                 sub_filter_str = (
-                    f"subtitles='{escaped_srt}':force_style="
+                    f"subtitles={srt_path.name}:force_style="
                     f"'Fontname={sub_font},FontSize={font_size},PrimaryColour=&H00FFFFFF,OutlineColour=&H75000000,"
                     f"BackColour=&H75000000,BorderStyle=3,Outline=2.5,Shadow=0,MarginV={margin_v}'"
                 )
 
         enc_name, enc_args = detect_hw_video_encoder()
         sw_enc_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+        video_path_abs = str(video_path.resolve())
+        mux_audio_abs = str(Path(mux_audio_path).resolve())
+        final_video_abs = str(final_video.resolve())
 
         def _build_ff_cmd(v_enc_args: list) -> list:
             if blur_zones:
@@ -4951,8 +5270,8 @@ def _execute_render_job(job: dict, data: dict) -> None:
                     prev_lbl = "[vout]"
                 return [
                     "ffmpeg", "-y",
-                    "-i", str(video_path),
-                    "-i", str(mux_audio_path),
+                    "-i", video_path_abs,
+                    "-i", mux_audio_abs,
                     "-filter_complex", ";".join(fc_parts),
                     "-map", prev_lbl,
                     "-map", "1:a:0",
@@ -4960,7 +5279,7 @@ def _execute_render_job(job: dict, data: dict) -> None:
                     "-c:a", "aac", "-b:a", "192k", "-af", "apad",
                     "-movflags", "+faststart",
                     "-shortest",
-                    str(final_video)
+                    final_video_abs
                 ]
             local_vf = list(v_filters)
             if dock_pad_filter:
@@ -4971,26 +5290,26 @@ def _execute_render_job(job: dict, data: dict) -> None:
             if combined_vf:
                 return [
                     "ffmpeg", "-y",
-                    "-i", str(video_path),
-                    "-i", str(mux_audio_path),
+                    "-i", video_path_abs,
+                    "-i", mux_audio_abs,
                     "-vf", combined_vf,
                     *v_enc_args,
                     "-c:a", "aac", "-b:a", "192k", "-af", "apad",
                     "-movflags", "+faststart",
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-shortest",
-                    str(final_video)
+                    final_video_abs
                 ]
             return [
                 "ffmpeg", "-y",
-                "-i", str(video_path),
-                "-i", str(mux_audio_path),
+                "-i", video_path_abs,
+                "-i", mux_audio_abs,
                 "-c:v", "copy",
                 "-c:a", "aac", "-b:a", "192k", "-af", "apad",
                 "-movflags", "+faststart",
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-shortest",
-                str(final_video)
+                final_video_abs
             ]
 
         is_stream_copy = (not blur_zones and not v_filters and not dock_pad_filter and not sub_filter_str)
@@ -5006,12 +5325,16 @@ def _execute_render_job(job: dict, data: dict) -> None:
         ff_timeout = max(600, min(2400, int(max(actual_v_dur, actual_a_dur) * 3.5)))
         ff_cmd = _build_ff_cmd(enc_args)
         try:
-            ff_res = run_tracked_subprocess(ff_cmd, timeout=ff_timeout, cancel_event=cancel_ev, job_record=job)
+            ff_res = run_tracked_subprocess(
+                ff_cmd, timeout=ff_timeout, cancel_event=cancel_ev, job_record=job, cwd=str(OUTPUT_DIR)
+            )
             if ff_res.returncode != 0 and not is_stream_copy and enc_name != "libx264":
                 # 硬件编码失败自动无感回退 libx264，保障 100% 出片成功率
                 used_encoder = "libx264"
                 _update_render_job(job, stageLabel="4/4 硬件编码回退为 libx264 渲染中…", encoder=used_encoder)
-                ff_res = run_tracked_subprocess(_build_ff_cmd(sw_enc_args), timeout=ff_timeout, cancel_event=cancel_ev, job_record=job)
+                ff_res = run_tracked_subprocess(
+                    _build_ff_cmd(sw_enc_args), timeout=ff_timeout, cancel_event=cancel_ev, job_record=job, cwd=str(OUTPUT_DIR)
+                )
             if ff_res.returncode != 0:
                 detail = extract_subprocess_error(ff_res.stderr, ff_res.stdout)
                 raise RuntimeError(f"FFmpeg 视频渲染失败: {detail or '请检查视频文件完整性'}")
@@ -5052,6 +5375,7 @@ def _execute_render_job(job: dict, data: dict) -> None:
         resp = {
             "success": True,
             "videoUrl": f"/media?path={urllib.parse.quote(str(final_video))}",
+            "videoPath": str(final_video.resolve()),
             "videoName": final_video.name,
             "audioUrl": f"/media?path={urllib.parse.quote(str(audio_path))}",
             "srtUrl": f"/media?path={urllib.parse.quote(str(srt_path))}",
@@ -5112,6 +5436,8 @@ def _execute_render_job(job: dict, data: dict) -> None:
     finally:
         if aligned_wav_path and aligned_wav_path.exists():
             aligned_wav_path.unlink(missing_ok=True)
+        if edge_txt_path and edge_txt_path.exists():
+            edge_txt_path.unlink(missing_ok=True)
         with RENDER_JOBS_LOCK:
             if _ACTIVE_RENDER_JOB_ID == job["id"]:
                 _ACTIVE_RENDER_JOB_ID = None
@@ -5344,8 +5670,19 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         else:
                             text = f"你好，我是{voice_entry['name']}，很高兴为您带来本期功能教程解说。"
                         tmp_preview = OUTPUT_DIR / f"preview_{safe_vid}_tmp_{os.getpid()}_{uuid.uuid4().hex[:4]}.mp3"
-                        cmd = get_edge_tts_cmd() + ["--voice", voice_entry["voice_id"], "--text", text, "--write-media", str(tmp_preview)]
-                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+                        cmd = get_edge_tts_cmd() + [
+                            "--voice", voice_entry["voice_id"],
+                            "--text", text,
+                            "--write-media", str(tmp_preview),
+                            *_edge_tts_extra_args(),
+                        ]
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=25,
+                            **hidden_subprocess_kwargs(),
+                        )
                         if proc.returncode == 0 and is_preview_file_ready(tmp_preview):
                             os.replace(str(tmp_preview), str(preview_file))
                         else:
@@ -5438,6 +5775,13 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             }, ensure_ascii=False).encode("utf-8"))
             return
 
+        elif path == "/api/storage-stats":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps(compute_studio_storage_stats(), ensure_ascii=False).encode("utf-8"))
+            return
+
         elif path == "/api/projects":
             projects = []
             if OUTPUT_DIR.exists():
@@ -5509,9 +5853,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                         })
                         seen_paths.add(resolved)
 
-            # 3. OpenScreen 默认录屏目录 (原始录制底稿，无运镜)
-            if RECORDINGS_DIR.exists():
-                for f in sorted(RECORDINGS_DIR.glob("*.mp4"), key=os.path.getmtime, reverse=True):
+            # 3. OpenScreen 录屏目录 (动态读取，支持用户更改录屏保存位置)
+            live_rec_dir = get_openscreen_recordings_dir()
+            if live_rec_dir.exists():
+                for f in sorted(live_rec_dir.glob("*.mp4"), key=os.path.getmtime, reverse=True):
                     resolved = str(f.resolve())
                     if resolved in seen_paths: continue
                     dur = get_video_duration(f)
@@ -5549,7 +5894,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 allowed_roots = [
                     DOWNLOADS_DIR.resolve(),
                     UPLOADS_DIR.resolve(),
-                    RECORDINGS_DIR.resolve(),
+                    get_openscreen_recordings_dir().resolve(),
                     OUTPUT_DIR.resolve()
                 ]
                 allowed_exts = {".mp4", ".mov", ".webm", ".mkv", ".mp3", ".wav", ".srt", ".jpg", ".jpeg", ".png"}
@@ -5706,6 +6051,39 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     "filename": clean_name,
                     "duration": dur
                 }).encode("utf-8"))
+                return
+
+            elif path == "/api/storage-cleanup":
+                data = self._read_json_body()
+                active_vp = str(data.get("activeVideoPath") or "").strip()
+                res_clean = cleanup_studio_storage(active_video_path=active_vp)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True, **res_clean}, ensure_ascii=False).encode("utf-8"))
+                return
+
+            elif path == "/api/set-recordings-dir":
+                data = self._read_json_body()
+                new_dir = str(data.get("dir") or "").strip()
+                if new_dir:
+                    os.environ["OPENSCREEN_RECORDINGS_DIR"] = new_dir
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True, "recordingsDir": str(get_openscreen_recordings_dir())}, ensure_ascii=False).encode("utf-8"))
+                return
+
+            elif path == "/api/shutdown":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True}).encode("utf-8"))
+                def _delayed_exit():
+                    time.sleep(0.05)
+                    cleanup_all_subprocesses()
+                    os._exit(0)
+                threading.Thread(target=_delayed_exit, daemon=True).start()
                 return
 
             elif path == "/api/register-media":

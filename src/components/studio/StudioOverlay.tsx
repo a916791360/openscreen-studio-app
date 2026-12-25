@@ -8,6 +8,9 @@ export interface StudioHandoffTarget {
 	videoPath?: string | null;
 	handoffPath?: string | null;
 	isExported?: boolean;
+	hasProject?: boolean;
+	projectTitle?: string | null;
+	rawVideoPath?: string | null;
 	nonce: number;
 }
 
@@ -20,13 +23,14 @@ interface StudioOverlayProps {
 	open: boolean;
 	target: StudioHandoffTarget | null;
 	onClose: () => void;
+	onOpenExport?: () => void;
 }
 
 function readDocumentTheme(): Theme {
 	return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
 }
 
-export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
+export function StudioOverlay({ open, target, onClose, onOpenExport }: StudioOverlayProps) {
 	const [theme, setTheme] = useState<Theme>(() => readDocumentTheme());
 	const iframeRef = useRef<HTMLIFrameElement | null>(null);
 	const [baseUrl, setBaseUrl] = useState<string | null>(null);
@@ -104,7 +108,10 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 				if (target?.videoPath) params.set("video", target.videoPath);
 				if (target?.handoffPath) params.set("handoff", target.handoffPath);
 				iframeLoadedRef.current = false;
-				lastSentNonceRef.current = target?.nonce ?? -1;
+				// Only mark this nonce as already delivered via query params when a concrete
+				// exported videoPath was encoded in the URL; otherwise let handleFrameLoad
+				// deliver openscreen-studio:editor-context once the iframe finishes booting.
+				lastSentNonceRef.current = target?.videoPath ? (target.nonce ?? -1) : -1;
 				return `${res.url}/?${params.toString()}`;
 			});
 			setLoading(false);
@@ -141,21 +148,38 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 			});
 	}, [open, baseUrl, initialSrc, startSidecar, postToFrame]);
 
+	const deliverTargetToFrame = useCallback(
+		(handoffTarget: StudioHandoffTarget | null) => {
+			if (!handoffTarget) return false;
+			if (handoffTarget.videoPath) {
+				return postToFrame({
+					type: "openscreen-studio:load-handoff",
+					videoPath: handoffTarget.videoPath,
+					handoffPath: handoffTarget.handoffPath ?? "",
+					isExported: handoffTarget.isExported !== false,
+					projectTitle: handoffTarget.projectTitle ?? "",
+					rawVideoPath: handoffTarget.rawVideoPath ?? "",
+				});
+			}
+			return postToFrame({
+				type: "openscreen-studio:editor-context",
+				hasProject: Boolean(handoffTarget.hasProject),
+				projectTitle: handoffTarget.projectTitle ?? "",
+				rawVideoPath: handoffTarget.rawVideoPath ?? "",
+				handoffPath: handoffTarget.handoffPath ?? "",
+			});
+		},
+		[postToFrame],
+	);
+
 	// Push new video/project handoffs seamlessly into the already-loaded Studio iframe
 	useEffect(() => {
-		if (!open || !baseUrl || !initialSrc || !iframeLoadedRef.current || !target?.videoPath) return;
+		if (!open || !baseUrl || !initialSrc || !iframeLoadedRef.current || !target) return;
 		if (lastSentNonceRef.current === target.nonce) return;
-		if (
-			postToFrame({
-				type: "openscreen-studio:load-handoff",
-				videoPath: target.videoPath,
-				handoffPath: target.handoffPath ?? "",
-				isExported: target.isExported !== false,
-			})
-		) {
+		if (deliverTargetToFrame(target)) {
 			lastSentNonceRef.current = target.nonce;
 		}
-	}, [open, baseUrl, initialSrc, target, postToFrame]);
+	}, [open, baseUrl, initialSrc, target, deliverTargetToFrame]);
 
 	// Sync light/dark theme to embedded Studio whenever Editor theme changes
 	useEffect(() => {
@@ -173,10 +197,19 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 				items?: unknown;
 				reqId?: string;
 				action?: string;
+				path?: string;
 				payload?: Record<string, unknown>;
 			};
 			if (msg.type === "openscreen-studio:back-to-editor") {
 				onClose();
+			} else if (msg.type === "openscreen-studio:open-export") {
+				if (onOpenExport) {
+					onOpenExport();
+				} else {
+					onClose();
+				}
+			} else if (msg.type === "openscreen-studio:reveal-file" && typeof msg.path === "string") {
+				void window.electronAPI?.studio?.revealFile?.(msg.path);
 			} else if (msg.type === "openscreen-studio:history-updated" && Array.isArray(msg.items)) {
 				setHistoryItems(
 					msg.items.filter(
@@ -231,7 +264,7 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 		};
 		window.addEventListener("message", onMessage);
 		return () => window.removeEventListener("message", onMessage);
-	}, [onClose, targetOrigin, postToFrame]);
+	}, [onClose, onOpenExport, targetOrigin, postToFrame]);
 
 	// Forward live voice-extension installation progress/logs from Electron main to Studio iframe
 	useEffect(() => {
@@ -259,20 +292,13 @@ export function StudioOverlay({ open, target, onClose }: StudioOverlayProps) {
 		const activeTheme = readDocumentTheme();
 		setTheme(activeTheme);
 		postToFrame({ type: "openscreen-studio:set-theme", theme: activeTheme });
-		// Flush any handoff that arrived while iframe was still booting
-		if (target?.videoPath && lastSentNonceRef.current !== target.nonce) {
-			if (
-				postToFrame({
-					type: "openscreen-studio:load-handoff",
-					videoPath: target.videoPath,
-					handoffPath: target.handoffPath ?? "",
-					isExported: target.isExported !== false,
-				})
-			) {
+		// Flush any handoff or editor context that arrived while iframe was still booting
+		if (target && lastSentNonceRef.current !== target.nonce) {
+			if (deliverTargetToFrame(target)) {
 				lastSentNonceRef.current = target.nonce;
 			}
 		}
-	}, [postToFrame, target]);
+	}, [postToFrame, target, deliverTargetToFrame]);
 
 	const handleHistorySelect = useCallback(
 		(idx: string) => {

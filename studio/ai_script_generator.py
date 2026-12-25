@@ -35,6 +35,7 @@ import urllib.request
 import wave
 from collections import OrderedDict
 from pathlib import Path
+from subproc_utils import hidden_subprocess_kwargs
 
 # 中文自然朗读语速（字/秒，包含字间停顿，以 Edge-TTS 神经网络男/女声为实测基准）
 CHARS_PER_SECOND = 4.3
@@ -42,30 +43,39 @@ CHARS_PER_SECOND = 4.3
 WORDS_PER_SECOND = 2.4
 
 def get_openscreen_base_dirs() -> list:
-    """【V3.3 跨平台】枚举当前操作系统下所有可能的 OpenScreen 应用数据根目录"""
+    """【V4.0 跨平台】枚举当前操作系统下所有可能的 OpenScreen / OpenScreen Studio 应用数据根目录"""
     cands = []
-    env_dir = os.environ.get("OPENSCREEN_DIR", "").strip()
-    if env_dir:
-        cands.append(Path(env_dir))
+    for env_name in ("OPENSCREEN_USER_DATA_DIR", "OPENSCREEN_DIR"):
+        env_dir = os.environ.get(env_name, "").strip()
+        if env_dir:
+            cands.append(Path(env_dir))
+    studio_data_env = os.environ.get("OPENSCREEN_STUDIO_DATA_DIR", "").strip()
+    if studio_data_env:
+        cands.append(Path(studio_data_env).parent)
     if sys.platform == "win32":
         for env_key in ("APPDATA", "LOCALAPPDATA"):
             val = os.environ.get(env_key)
             if val:
                 cands.append(Path(val) / "openscreen")
                 cands.append(Path(val) / "OpenScreen")
+                cands.append(Path(val) / "OpenScreen Studio")
         cands.append(Path.home() / "AppData/Roaming/openscreen")
         cands.append(Path.home() / "AppData/Roaming/OpenScreen")
+        cands.append(Path.home() / "AppData/Roaming/OpenScreen Studio")
         cands.append(Path.home() / "AppData/Local/openscreen")
     elif sys.platform == "darwin":
         cands.append(Path.home() / "Library/Application Support/openscreen")
         cands.append(Path.home() / "Library/Application Support/OpenScreen")
+        cands.append(Path.home() / "Library/Application Support/OpenScreen Studio")
     else:
         xdg = os.environ.get("XDG_CONFIG_HOME")
         if xdg:
             cands.append(Path(xdg) / "openscreen")
             cands.append(Path(xdg) / "OpenScreen")
+            cands.append(Path(xdg) / "OpenScreen Studio")
         cands.append(Path.home() / ".config/openscreen")
         cands.append(Path.home() / ".config/OpenScreen")
+        cands.append(Path.home() / ".config/OpenScreen Studio")
     # 去重（忽略大小写重复）
     seen = set()
     result = []
@@ -77,13 +87,18 @@ def get_openscreen_base_dirs() -> list:
     return result
 
 def get_openscreen_recordings_dir() -> Path:
-    """【V3.3 跨平台】返回主 OpenScreen recordings 目录"""
+    """【V4.0 跨平台】优先使用 Electron 同步传入的自定义录屏目录，其次回退默认 recordings 目录"""
+    env_rec = os.environ.get("OPENSCREEN_RECORDINGS_DIR", "").strip()
+    if env_rec:
+        ep = Path(env_rec)
+        if ep.exists():
+            return ep
     bases = get_openscreen_base_dirs()
     for b in bases:
         rec = b / "recordings"
         if rec.exists():
             return rec
-    return (bases[0] / "recordings") if bases else (Path.home() / "openscreen/recordings")
+    return Path(env_rec) if env_rec else ((bases[0] / "recordings") if bases else (Path.home() / "openscreen/recordings"))
 
 def get_openscreen_project_dirs() -> list:
     """
@@ -602,7 +617,8 @@ def extract_phase_contact_sheets(
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=10
+                    timeout=10,
+                    **hidden_subprocess_kwargs(),
                 )
                 if fp.exists() and fp.stat().st_size > 100:
                     return p_idx, fp
@@ -664,7 +680,8 @@ def extract_phase_contact_sheets(
                             "-vf", f"scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,tile={cols}x{rows}",
                             "-frames:v", "1", "-q:v", "4", str(sheet_path)
                         ],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True,
+                        **hidden_subprocess_kwargs(),
                     )
                     if sheet_path.exists():
                         b64_str = base64.b64encode(sheet_path.read_bytes()).decode("ascii")
@@ -1225,7 +1242,7 @@ def get_file_duration(p: Path) -> float:
     if val <= 0 and shutil.which("ffprobe"):
         try:
             cmd = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(p)]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, **hidden_subprocess_kwargs())
             parsed = float(res.stdout.strip())
             if math.isfinite(parsed) and parsed > 0:
                 val = parsed
@@ -1235,7 +1252,7 @@ def get_file_duration(p: Path) -> float:
     # Layer 3: ffmpeg -i stderr Duration: HH:MM:SS.xx
     if val <= 0 and shutil.which("ffmpeg"):
         try:
-            res = subprocess.run(['ffmpeg', '-hide_banner', '-i', str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            res = subprocess.run(['ffmpeg', '-hide_banner', '-i', str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, **hidden_subprocess_kwargs())
             m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
             if m:
                 parsed = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
@@ -1923,7 +1940,7 @@ def detect_visual_scene_changes(video_path: Path, threshold: float = 0.24, min_g
                 "-an", "-sn", "-dn", "-vf", f"fps=2,scale=320:-1,select='gt(scene,{threshold})',showinfo",
                 "-f", "null", "-"
             ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=scan_timeout)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=scan_timeout, **hidden_subprocess_kwargs())
         raw_times = []
         for line in (res.stderr or "").splitlines():
             if "pts_time:" in line:
@@ -2306,7 +2323,8 @@ def align_tts_to_phases(
             ["ffmpeg", "-y", "-i", str(audio_path), "-ac", "1", "-ar", str(sr), "-sample_fmt", "s16", str(src_wav)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            check=True
+            check=True,
+            **hidden_subprocess_kwargs(),
         )
 
         with wave.open(str(src_wav), "rb") as wf:
@@ -2343,7 +2361,8 @@ def align_tts_to_phases(
                 ["ffmpeg", "-y", "-i", str(in_w), "-af", f"atempo={spd:.4f}", "-ac", "1", "-ar", str(sr), "-sample_fmt", "s16", str(out_w)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=True
+                check=True,
+                **hidden_subprocess_kwargs(),
             )
             with wave.open(str(out_w), "rb") as wf:
                 out_arr = array.array("h")
@@ -2484,7 +2503,8 @@ def align_tts_to_phases(
             ["ffmpeg", "-y", "-i", str(aligned_wav), "-b:a", "192k", str(audio_path)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            check=True
+            check=True,
+            **hidden_subprocess_kwargs(),
         )
         srt_path.write_text("\n\n".join(new_srt_blocks) + "\n", encoding="utf-8")
         return {
@@ -2881,7 +2901,8 @@ def generate_sync_check_grid(
             try:
                 subprocess.run(
                     ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(vp), "-an", "-sn", "-dn", "-frames:v", "1", "-q:v", "4", str(frame_p)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                    **hidden_subprocess_kwargs(),
                 )
             except Exception:
                 return None
@@ -2933,7 +2954,8 @@ def generate_sync_check_grid(
                     "-vf", f"scale=640:360,tile={cols}x{rows}",
                     "-frames:v", "1", "-q:v", "3", str(out_jpg)
                 ],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=True
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=True,
+                **hidden_subprocess_kwargs(),
             )
             return {"generated": True, "path": str(out_jpg), "panels": len(frame_files)}
     except Exception as e:

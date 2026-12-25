@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, dialog, type IpcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, type IpcMain, session, shell } from "electron";
 
 export interface StudioStatus {
 	running: boolean;
@@ -66,6 +66,85 @@ let voiceInstallCancelRequested = false;
 let voiceInstallStep: VoiceExtStatus["step"] = "idle";
 let voiceInstallError: string | null = null;
 let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
+let getRecordingsDirProvider: (() => string) | null = null;
+
+function killProcessTree(proc: ChildProcess): Promise<void> {
+	if (!proc || proc.exitCode !== null || proc.killed) return Promise.resolve();
+	const pid = proc.pid;
+	if (process.platform === "win32" && pid) {
+		return new Promise<void>((resolve) => {
+			execFile(
+				"taskkill",
+				["/F", "/T", "/PID", String(pid)],
+				{ timeout: 4000, windowsHide: true },
+				() => {
+					try {
+						if (proc.exitCode === null) proc.kill();
+					} catch {
+						// ignore
+					}
+					resolve();
+				},
+			);
+		});
+	}
+	return new Promise<void>((resolve) => {
+		const timer = setTimeout(() => {
+			try {
+				proc.kill("SIGKILL");
+			} catch {
+				// ignore
+			}
+			resolve();
+		}, 2500);
+		proc.once("exit", () => {
+			clearTimeout(timer);
+			resolve();
+		});
+		try {
+			proc.kill("SIGTERM");
+		} catch {
+			clearTimeout(timer);
+			resolve();
+		}
+	});
+}
+
+async function resolveSystemProxyEnv(): Promise<Record<string, string>> {
+	if (
+		process.env.HTTPS_PROXY ||
+		process.env.https_proxy ||
+		process.env.HTTP_PROXY ||
+		process.env.http_proxy ||
+		process.env.ALL_PROXY ||
+		process.env.all_proxy
+	) {
+		return {};
+	}
+	try {
+		const proxyRule = await session.defaultSession.resolveProxy("https://speech.platform.bing.com");
+		for (const part of proxyRule.split(";")) {
+			const trimmed = part.trim();
+			const m = /^(PROXY|HTTPS|SOCKS5?)\s+([^\s;]+)$/i.exec(trimmed);
+			if (!m) continue;
+			const kind = m[1].toUpperCase();
+			const hostPort = m[2];
+			const scheme =
+				kind === "HTTPS"
+					? "https"
+					: kind === "SOCKS5"
+						? "socks5"
+						: kind === "SOCKS"
+							? "socks"
+							: "http";
+			const proxyUrl = `${scheme}://${hostPort}`;
+			return { HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl };
+		}
+	} catch {
+		// Best-effort proxy detection; fall back to direct network
+	}
+	return {};
+}
 
 interface DirSizeCacheEntry {
 	dirPath: string;
@@ -468,8 +547,10 @@ export async function installVoiceExtension(options?: {
 	const venvDir = getManagedVenvDir();
 	const venvPython = getVenvPython(venvDir);
 	const reqFile = path.join(studioDir, "requirements-voice.txt");
+	const proxyEnv = await resolveSystemProxyEnv();
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
+		...proxyEnv,
 		PYTHONUTF8: "1",
 		PYTHONIOENCODING: "utf-8",
 		PIP_DISABLE_PIP_VERSION_CHECK: "1",
@@ -526,7 +607,54 @@ export async function installVoiceExtension(options?: {
 
 		if (process.platform === "win32") {
 			const hasNvidia = await detectNvidiaGpu();
-			if (!hasNvidia) {
+			if (hasNvidia) {
+				emitVoiceExtEvent({
+					type: "log",
+					line: "检测到 NVIDIA 独立显卡，优先安装 CUDA GPU 加速版 PyTorch（cu124）…",
+				});
+				let rt = await runStreamedProcess(
+					venvPython,
+					[
+						"-m",
+						"pip",
+						"install",
+						"torch>=2.2.0",
+						"torchaudio>=2.2.0",
+						"--index-url",
+						"https://download.pytorch.org/whl/cu124",
+					],
+					env,
+					studioDir,
+				);
+				if (voiceInstallCancelRequested) return await fail("已取消安装。");
+				if (rt.code !== 0) {
+					emitVoiceExtEvent({
+						type: "log",
+						line: "cu124 源安装未成功，尝试 cu121 CUDA 源…",
+					});
+					rt = await runStreamedProcess(
+						venvPython,
+						[
+							"-m",
+							"pip",
+							"install",
+							"torch>=2.2.0",
+							"torchaudio>=2.2.0",
+							"--index-url",
+							"https://download.pytorch.org/whl/cu121",
+						],
+						env,
+						studioDir,
+					);
+					if (voiceInstallCancelRequested) return await fail("已取消安装。");
+				}
+				if (rt.code !== 0) {
+					emitVoiceExtEvent({
+						type: "log",
+						line: "CUDA 源安装未完成，继续尝试默认源（将降级 CPU 推理）…",
+					});
+				}
+			} else {
 				emitVoiceExtEvent({
 					type: "log",
 					line: "未检测到 NVIDIA 独立显卡，优先安装轻量 CPU 版 PyTorch。",
@@ -560,7 +688,12 @@ export async function installVoiceExtension(options?: {
 		);
 		if (voiceInstallCancelRequested) return await fail("已取消安装。");
 		if (r2.code !== 0) {
-			return await fail(`依赖安装失败（code=${r2.code}）。${r2.stderrTail.slice(-400)}`);
+			const tail = r2.stderrTail.slice(-400);
+			const longPathHint =
+				process.platform === "win32" && /FileNotFoundError|No such file or directory/i.test(tail)
+					? "（提示：Windows 默认限制路径 260 字符，可在管理员 PowerShell 中开启 LongPathsEnabled 后重试）"
+					: "";
+			return await fail(`依赖安装失败（code=${r2.code}）。${tail}${longPathHint}`);
 		}
 
 		// Step 3: Verify imports
@@ -592,28 +725,9 @@ export async function installVoiceExtension(options?: {
 export async function cancelVoiceInstall(): Promise<{ ok: boolean }> {
 	voiceInstallCancelRequested = true;
 	const proc = voiceInstallProc;
-	if (!proc) return { ok: true };
-	await new Promise<void>((resolve) => {
-		const timer = setTimeout(() => {
-			try {
-				proc.kill("SIGKILL");
-			} catch {
-				// ignore
-			}
-			resolve();
-		}, 2000);
-		proc.once("exit", () => {
-			clearTimeout(timer);
-			resolve();
-		});
-		try {
-			proc.kill("SIGTERM");
-		} catch {
-			clearTimeout(timer);
-			resolve();
-		}
-	});
 	voiceInstallProc = null;
+	if (!proc) return { ok: true };
+	await killProcessTree(proc);
 	return { ok: true };
 }
 
@@ -708,6 +822,48 @@ export async function openCustomVoiceDir(): Promise<{ ok: boolean; path: string 
 	return { ok: true, path: dir };
 }
 
+export function revealStudioFile(rawPath: string): { ok: boolean; error?: string } {
+	const cleaned = String(rawPath || "").trim();
+	if (!cleaned) return { ok: false, error: "缺少文件路径" };
+	try {
+		const resolved = path.resolve(cleaned);
+		if (!fs.existsSync(resolved)) return { ok: false, error: "文件不存在" };
+		const allowedRoots = [
+			path.resolve(getDataDir()),
+			path.resolve(app.getPath("downloads")),
+			...(getRecordingsDirProvider ? [path.resolve(getRecordingsDirProvider())] : []),
+		];
+		const isAllowed = allowedRoots.some((root) => {
+			const rel = path.relative(root, resolved);
+			return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+		});
+		if (!isAllowed) return { ok: false, error: "不在允许的媒体目录内" };
+		shell.showItemInFolder(resolved);
+		return { ok: true };
+	} catch (err) {
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+}
+
+export async function notifyStudioRecordingsDirChanged(dir: string): Promise<void> {
+	if (!dir || !sidecarUrl) return;
+	try {
+		const ctrl = new AbortController();
+		const timer = setTimeout(() => ctrl.abort(), 2000);
+		const headers: Record<string, string> = { "Content-Type": "application/json" };
+		if (sidecarToken) headers["X-Studio-Token"] = sidecarToken;
+		await fetch(`${sidecarUrl}/api/set-recordings-dir`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ dir }),
+			signal: ctrl.signal,
+		});
+		clearTimeout(timer);
+	} catch {
+		// Best-effort sync; next sidecar restart reads live RecordingsDirProvider
+	}
+}
+
 async function fetchHealth(
 	baseUrl: string,
 	token?: string | null,
@@ -771,114 +927,124 @@ export async function ensureStudioRunning(): Promise<StudioEnsureResult> {
 		}
 
 		const voiceCfg = readVoiceExtConfig();
-		const env: NodeJS.ProcessEnv = {
-			...process.env,
-			PYTHONUTF8: "1",
-			PYTHONIOENCODING: "utf-8",
-			PYTHONUNBUFFERED: "1",
-			OPENSCREEN_STUDIO_NO_BROWSER: "1",
-			OPENSCREEN_STUDIO_DATA_DIR: dataDir,
-			OPENSCREEN_STUDIO_TOKEN: sessionToken,
-		};
-		if (voiceCfg.linkedPython) {
-			env.OPENSCREEN_STUDIO_VOICE_PYTHON = voiceCfg.linkedPython;
-		}
-		if (voiceCfg.useMirror && voiceCfg.hfEndpoint) {
-			env.HF_ENDPOINT = voiceCfg.hfEndpoint;
-		}
-		if (ffmpegDir) {
-			env.OPENSCREEN_STUDIO_FFMPEG_DIR = ffmpegDir;
-		}
+		const recordingsDir = getRecordingsDirProvider ? getRecordingsDirProvider() : "";
+		const startWithProxy = async () => {
+			const proxyEnv = await resolveSystemProxyEnv();
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				...proxyEnv,
+				PYTHONUTF8: "1",
+				PYTHONIOENCODING: "utf-8",
+				PYTHONUNBUFFERED: "1",
+				OPENSCREEN_STUDIO_NO_BROWSER: "1",
+				OPENSCREEN_STUDIO_DATA_DIR: dataDir,
+				OPENSCREEN_USER_DATA_DIR: app.getPath("userData"),
+				OPENSCREEN_STUDIO_TOKEN: sessionToken,
+			};
+			if (recordingsDir) {
+				env.OPENSCREEN_RECORDINGS_DIR = recordingsDir;
+			}
+			if (voiceCfg.linkedPython) {
+				env.OPENSCREEN_STUDIO_VOICE_PYTHON = voiceCfg.linkedPython;
+			}
+			if (voiceCfg.useMirror && voiceCfg.hfEndpoint) {
+				env.HF_ENDPOINT = voiceCfg.hfEndpoint;
+			}
+			if (ffmpegDir) {
+				env.OPENSCREEN_STUDIO_FFMPEG_DIR = ffmpegDir;
+			}
 
-		let settled = false;
-		let stderrTail = "";
-		const finish = (result: StudioEnsureResult) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timeout);
-			startPromise = null;
-			resolve(result);
-		};
+			let settled = false;
+			let stderrTail = "";
+			const finish = (result: StudioEnsureResult) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timeout);
+				startPromise = null;
+				resolve(result);
+			};
 
-		const timeout = setTimeout(() => {
-			const msg = `Studio backend startup timed out.${stderrTail ? `\n${stderrTail}` : ""}`;
-			lastError = msg;
-			void shutdownStudio();
-			finish({ ok: false, error: msg });
-		}, 20_000);
-
-		try {
-			const proc = spawn(pyBin, args, {
-				cwd: studioDir,
-				env,
-				stdio: ["ignore", "pipe", "pipe"],
-				windowsHide: true,
-			});
-			childProc = proc;
-			lastError = null;
-
-			let stdoutBuf = "";
-			proc.stdout?.on("data", (chunk: Buffer) => {
-				stdoutBuf += chunk.toString("utf8");
-				const lines = stdoutBuf.split(/\r?\n/);
-				stdoutBuf = lines.pop() ?? "";
-				for (const line of lines) {
-					const m = /^STUDIO_READY\s+(http:\/\/127\.0\.0\.1:(\d+))/.exec(line.trim());
-					if (m) {
-						sidecarUrl = m[1];
-						sidecarPort = Number(m[2]);
-						sidecarToken = sessionToken;
-						void fetchHealth(sidecarUrl, sessionToken).then((health) => {
-							finish({
-								ok: true,
-								url: sidecarUrl ?? undefined,
-								port: sidecarPort ?? undefined,
-								token: sessionToken,
-								version: typeof health?.version === "string" ? health.version : "4.0.0",
-								ffmpeg: Boolean(health?.ffmpeg),
-								ffprobe: Boolean(health?.ffprobe),
-								edgeTts: Boolean(health?.edgeTts),
-								dataDir,
-							});
-						});
-					}
-				}
-			});
-
-			proc.stderr?.on("data", (chunk: Buffer) => {
-				stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1200);
-			});
-
-			proc.on("error", (err) => {
-				const msg = `Failed to launch Python (${pyBin}): ${err.message}`;
+			const timeout = setTimeout(() => {
+				const msg = `Studio backend startup timed out.${stderrTail ? `\n${stderrTail}` : ""}`;
 				lastError = msg;
-				childProc = null;
-				sidecarUrl = null;
-				sidecarPort = null;
-				sidecarToken = null;
+				void shutdownStudio();
 				finish({ ok: false, error: msg });
-			});
+			}, 20_000);
 
-			proc.on("exit", (code, signal) => {
-				if (childProc === proc) {
+			try {
+				const proc = spawn(pyBin, args, {
+					cwd: studioDir,
+					env,
+					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
+				});
+				childProc = proc;
+				lastError = null;
+
+				let stdoutBuf = "";
+				proc.stdout?.on("data", (chunk: Buffer) => {
+					stdoutBuf += chunk.toString("utf8");
+					const lines = stdoutBuf.split(/\r?\n/);
+					stdoutBuf = lines.pop() ?? "";
+					for (const line of lines) {
+						const m = /^STUDIO_READY\s+(http:\/\/127\.0\.0\.1:(\d+))/.exec(line.trim());
+						if (m) {
+							sidecarUrl = m[1];
+							sidecarPort = Number(m[2]);
+							sidecarToken = sessionToken;
+							void fetchHealth(sidecarUrl, sessionToken).then((health) => {
+								finish({
+									ok: true,
+									url: sidecarUrl ?? undefined,
+									port: sidecarPort ?? undefined,
+									token: sessionToken,
+									version: typeof health?.version === "string" ? health.version : "4.0.0",
+									ffmpeg: Boolean(health?.ffmpeg),
+									ffprobe: Boolean(health?.ffprobe),
+									edgeTts: Boolean(health?.edgeTts),
+									dataDir,
+								});
+							});
+						}
+					}
+				});
+
+				proc.stderr?.on("data", (chunk: Buffer) => {
+					stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1200);
+				});
+
+				proc.on("error", (err) => {
+					const msg = `Failed to launch Python (${pyBin}): ${err.message}`;
+					lastError = msg;
 					childProc = null;
 					sidecarUrl = null;
 					sidecarPort = null;
 					sidecarToken = null;
-				}
-				if (!settled) {
-					const msg = `Studio exited early (code=${code}, signal=${signal}).${
-						stderrTail ? `\n${stderrTail}` : ""
-					}`;
-					lastError = msg;
 					finish({ ok: false, error: msg });
-				}
-			});
-		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err);
-			lastError = msg;
-			finish({ ok: false, error: msg });
-		}
+				});
+
+				proc.on("exit", (code, signal) => {
+					if (childProc === proc) {
+						childProc = null;
+						sidecarUrl = null;
+						sidecarPort = null;
+						sidecarToken = null;
+					}
+					if (!settled) {
+						const msg = `Studio exited early (code=${code}, signal=${signal}).${
+							stderrTail ? `\n${stderrTail}` : ""
+						}`;
+						lastError = msg;
+						finish({ ok: false, error: msg });
+					}
+				});
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				lastError = msg;
+				finish({ ok: false, error: msg });
+			}
+		};
+		void startWithProxy();
 	});
 
 	return startPromise;
@@ -956,34 +1122,43 @@ export async function shutdownStudio(): Promise<void> {
 	}
 	await cancelVoiceInstall();
 	const proc = childProc;
+	const url = sidecarUrl;
+	const token = sidecarToken;
 	childProc = null;
 	sidecarUrl = null;
 	sidecarPort = null;
 	sidecarToken = null;
-	if (!proc || proc.killed) return;
-	await new Promise<void>((resolve) => {
-		const timer = setTimeout(() => {
-			try {
-				proc.kill("SIGKILL");
-			} catch {
-				// ignore
-			}
-			resolve();
-		}, 2500);
-		proc.once("exit", () => {
-			clearTimeout(timer);
-			resolve();
-		});
+	if (!proc || proc.killed || proc.exitCode !== null) return;
+	// Ask the sidecar to cleanly tear down its F5-TTS worker and ffmpeg children before
+	// terminating the process tree (critical on Windows where SIGTERM hard-kills immediately).
+	if (url) {
 		try {
-			proc.kill("SIGTERM");
+			const ctrl = new AbortController();
+			const t = setTimeout(() => ctrl.abort(), 800);
+			const headers: Record<string, string> = {};
+			if (token) headers["X-Studio-Token"] = token;
+			await fetch(`${url}/api/shutdown`, { method: "POST", headers, signal: ctrl.signal });
+			clearTimeout(t);
+			await new Promise<void>((resolve) => {
+				if (proc.exitCode !== null) {
+					resolve();
+					return;
+				}
+				const waitTimer = setTimeout(resolve, 700);
+				proc.once("exit", () => {
+					clearTimeout(waitTimer);
+					resolve();
+				});
+			});
 		} catch {
-			clearTimeout(timer);
-			resolve();
+			// Fall through to forced tree kill
 		}
-	});
+	}
+	await killProcessTree(proc);
 }
 
-export function registerStudioIpc(ipcMain: IpcMain): void {
+export function registerStudioIpc(ipcMain: IpcMain, getRecordingsDir?: () => string): void {
+	if (getRecordingsDir) getRecordingsDirProvider = getRecordingsDir;
 	ipcMain.handle("studio:ensure-running", () => ensureStudioRunning());
 	ipcMain.handle("studio:get-status", () => getStudioStatus());
 	ipcMain.handle(
@@ -1001,6 +1176,7 @@ export function registerStudioIpc(ipcMain: IpcMain): void {
 		await shutdownStudio();
 		return { ok: true };
 	});
+	ipcMain.handle("studio:reveal-file", (_event, filePath: string) => revealStudioFile(filePath));
 	ipcMain.handle("studio:voice-ext-status", () => getVoiceExtStatus());
 	ipcMain.handle("studio:voice-ext-install", (_event, opts?: { useMirror?: boolean }) =>
 		installVoiceExtension(opts),
